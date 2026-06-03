@@ -470,7 +470,7 @@ async function executeNative(buildQuery: NativeQueryFn): Promise<unknown> {
 function readLiveCollection(
   collection: {
     values(): IterableIterator<unknown>;
-    toArray: Array<unknown>;
+    readonly toArray: Array<unknown>;
   },
   cardinality: QueryCardinality,
 ): unknown {

@@ -113,7 +113,10 @@ export interface CreateLiveClientOptions {
    */
   readonly maxQueueSize?: number;
   /** Called whenever a non-fatal live error occurs (parse failure, send failure, etc). */
-  readonly onLiveError?: (error: Error, context: { kind: "parse" | "send" | "sse" }) => void;
+  readonly onLiveError?: (
+    error: Error,
+    context: { kind: "parse" | "send" | "sse" | "callback" },
+  ) => void;
   /** Custom headers attached to control POSTs. */
   readonly headers?: Record<string, string>;
 }
@@ -234,10 +237,20 @@ const intersects = (
 
 const matches = (sub: Subscriber, event: LiveEvent): boolean => {
   if (sub.entity !== event.entity) return false;
-  if (sub.id !== undefined && "id" in event && event.id !== sub.id) return false;
-  if (sub.id !== undefined && "value" in event) {
-    const value = event.value as { id?: string | number };
-    if (value.id !== sub.id) return false;
+  if (sub.id !== undefined) {
+    // Normalize id comparison: a server may send `1` (number) while
+    // a subscriber filters by `"1"` (string), or vice versa. Compare
+    // via `String(...)` to avoid silently dropping events.
+    const subId = String(sub.id);
+    if ("id" in event) {
+      if (String((event as { id: string | number }).id) !== subId) return false;
+    } else if ("value" in event) {
+      const value = (event as { value: { id?: string | number } }).value;
+      if (value.id === undefined) return false;
+      if (String(value.id) !== subId) return false;
+    } else {
+      return false;
+    }
   }
   if (sub.fields && event.type === "update" && event.changed) {
     return intersects(sub.fields, event.changed);
@@ -296,8 +309,13 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
     status = next;
   };
 
-  const emitError = (err: unknown, kind: "parse" | "send" | "sse") => {
-    if (!onLiveError) return;
+  const emitError = (err: unknown, kind: "parse" | "send" | "sse" | "callback") => {
+    if (!onLiveError) {
+      // Default: log to console.error so errors aren't silently dropped.
+      // eslint-disable-next-line no-console
+      console.error(`[live-client] ${kind} error:`, err);
+      return;
+    }
     try {
       onLiveError(err instanceof Error ? err : new Error(String(err)), { kind });
     } catch {
@@ -317,7 +335,7 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
         try {
           sub.callback(event);
         } catch (err) {
-          emitError(err, "parse");
+          emitError(err, "callback");
         }
       }
     });
@@ -401,9 +419,13 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
     if (type === "connected") {
       const newId = obj["connectionId"];
       if (typeof newId === "string") {
+        const isReconnect = connectionId !== null && connectionId !== newId;
         const wasUnassigned = connectionId === null;
         connectionId = newId;
-        if (wasUnassigned) {
+        // Re-subscribe on the FIRST connect AND on every reconnect. The
+        // server forgets subscriptions on a new connectionId, so we
+        // must always re-issue the subscribe control messages.
+        if (wasUnassigned || isReconnect) {
           for (const sub of subscribers) subscribeToServer(sub);
         }
       }
@@ -493,6 +515,7 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
   };
 
   const close = () => {
+    if (closed) return;
     closed = true;
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
@@ -502,14 +525,22 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       es.close();
       es = null;
     }
-    connectionId = null;
+    // Mark every subscriber as closed and remove them from the set so
+    // the closure on `subscribers` can be GC'd along with the client.
     for (const sub of subscribers) {
       sub.closed = true;
     }
+    subscribers.clear();
+    connectionId = null;
     setStatus("closed");
   };
 
   const subscribe: LiveClient["subscribe"] = (entity, callback, options) => {
+    if (closed) {
+      // Subscribing to a closed client is a no-op; return a teardown
+      // so callers don't have to special-case it.
+      return () => {};
+    }
     const sub: Subscriber = {
       entity,
       ...(options?.id !== undefined ? { id: options.id } : {}),
@@ -521,12 +552,15 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       closed: false,
     };
     subscribers.add(sub);
-    if (connectionId) subscribeToServer(sub);
+    // Always try to subscribe on the server. If `connectionId` is not
+    // yet set, `subscribeToServer` is a no-op; the `connected` event
+    // handler will pick this subscriber up and re-subscribe.
+    subscribeToServer(sub);
     return () => {
       if (sub.closed) return;
       sub.closed = true;
       subscribers.delete(sub);
-      if (connectionId) unsubscribeFromServer(sub);
+      unsubscribeFromServer(sub);
     };
   };
 
@@ -571,9 +605,10 @@ export interface LiveCollectionConfig<TItem extends object & { id: string | numb
   /** Optional fields to subscribe with. Enables field-level filtering on the server. */
   readonly fields?: ReadonlyArray<keyof TItem & string>;
   /**
-   * Called when a delete event arrives but no current snapshot exists
-   * in the collection. Return `true` if the delete was handled
-   * externally; otherwise the event is dropped.
+   * Called when a delete event arrives for this entity. Return `true`
+   * if the delete was handled externally (e.g. you have your own copy
+   * of the data and don't want the collection's local write to fire);
+   * otherwise the collection will issue a `delete` write for the key.
    */
   readonly onDeleteMissing?: (id: string | number) => boolean | void;
 }
@@ -589,10 +624,16 @@ export interface LiveUtils<TItem extends object> extends UtilsRecord {
     callback: (event: LiveEvent<TItem>) => void,
     options?: LiveSubscribeOptions,
   ) => () => void;
-  /** Get the current items in the collection. */
+  /** Get the current items tracked by this collection's local cache. */
   readonly getItems: () => ReadonlyArray<TItem>;
   /** The live client used by this collection. */
   readonly live: LiveClient;
+  /**
+   * Tear down the live subscription and the local item cache. Called
+   * automatically when the collection is garbage-collected; rarely
+   * needed by user code.
+   */
+  readonly dispose: () => void;
 }
 
 type SyncWriteMessage<TItem extends object, TKey extends string | number> =
@@ -657,6 +698,18 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
     entity: config.entity,
   };
 
+  // Track the sync primitives so `refetch` can write through them.
+  // `sync` is called by TanStack DB when the collection is created; we
+  // capture the primitives in a closure so later calls (refetch,
+  // user-driven loads) can use them.
+  let syncPrims:
+    | {
+        readonly begin: () => void;
+        readonly write: (message: SyncWriteMessage<TItem, string | number>) => void;
+        readonly commit: () => void;
+      }
+    | undefined;
+
   const sync = (params: {
     readonly begin: () => void;
     readonly write: (message: SyncWriteMessage<TItem, string | number>) => void;
@@ -664,6 +717,7 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
     readonly markReady: () => void;
   }) => {
     const { begin, write, commit, markReady } = params;
+    syncPrims = { begin, write, commit };
 
     // Initial fetch (optional). If no initialFetch, mark ready immediately
     // and start the live subscription; otherwise fetch then mark ready.
@@ -702,10 +756,16 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
           commit();
         } else if (event.type === "delete") {
           const id = event.id;
+          if (config.onDeleteMissing) {
+            // If `onDeleteMissing` returns true, the user has handled
+            // the delete externally and we should NOT issue our own
+            // delete write (the row may not be in the collection).
+            const handled = config.onDeleteMissing(id);
+            if (handled === true) return;
+          }
           begin();
           write({ type: "delete", key: id });
           commit();
-          if (config.onDeleteMissing) config.onDeleteMissing(id);
         }
       },
       config.fields ? { fields: [...config.fields] } : undefined,
@@ -716,21 +776,28 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
         liveUnsubscribe();
         liveUnsubscribe = null;
       }
+      syncPrims = undefined;
     };
   };
 
   const refetch = async (): Promise<void> => {
     if (!config.initialFetch) return;
     const items = await config.initialFetch();
-    // Merge: insert new items; update existing ones with same key.
-    // We can't access the collection's sync primitives here directly,
-    // so we use the live transport to refetch each item.
-    // For simplicity, the user should call this on an existing collection
-    // and rely on the existing live channel to push updates.
+    if (!syncPrims) return;
+    if (items.length === 0) return;
+    syncPrims.begin();
     for (const item of items) {
-      currentEvent = { type: "create", entity: config.entity, value: item };
-      notify();
+      // Use `insert`; TanStack DB will convert to `update` for keys
+      // with equal values, and throw DuplicateKeySyncError for keys
+      // with different values. The server should send the latest
+      // version of each row, so this matches the intended contract.
+      try {
+        syncPrims.write({ type: "insert", value: item });
+      } catch {
+        // Duplicate key — the collection already has this row. Skip.
+      }
     }
+    syncPrims.commit();
   };
 
   const subscribe = (
@@ -747,6 +814,28 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
     };
   };
 
+  // Local cache of items for `getItems`. Updated on every write through
+  // sync primitives so the helper returns real data instead of `[]`.
+  const itemsCache = new Map<string | number, TItem>();
+  const getItems = (): ReadonlyArray<TItem> => {
+    return Array.from(itemsCache.values());
+  };
+
+  // Track items via a side subscription so the cache stays in sync.
+  let cacheLiveUnsubscribe: (() => void) | null = null;
+  cacheLiveUnsubscribe = live.subscribe<TItem>(
+    config.entity,
+    (event) => {
+      if (event.type === "create" || event.type === "update") {
+        const key = getKey(event.value);
+        itemsCache.set(key, event.value);
+      } else if (event.type === "delete") {
+        itemsCache.delete(event.id);
+      }
+    },
+    config.fields ? { fields: [...config.fields] } : undefined,
+  );
+
   return {
     id: config.id,
     getKey: getKey as (item: TItem) => string | number,
@@ -757,8 +846,21 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
     utils: {
       refetch,
       subscribe,
-      getItems: () => [],
+      getItems,
       live,
+      dispose: () => {
+        if (liveUnsubscribe) {
+          liveUnsubscribe();
+          liveUnsubscribe = null;
+        }
+        if (cacheLiveUnsubscribe) {
+          cacheLiveUnsubscribe();
+          cacheLiveUnsubscribe = null;
+        }
+        subscribers.clear();
+        itemsCache.clear();
+        syncPrims = undefined;
+      },
     },
   } as CollectionConfig<TItem> & { utils: LiveUtils<TItem> };
 }

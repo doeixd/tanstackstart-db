@@ -37,8 +37,9 @@ const captureSse = () => {
   const chunks: string[] = [];
   const encoder = new TextEncoder();
   return {
-    send: (event: string, frame: string) => {
-      chunks.push(`event: ${event}\n${frame}`);
+    // New API: receive a fully-encoded SSE frame.
+    send: (frame: string) => {
+      chunks.push(frame);
     },
     raw: () => chunks.join(""),
     frames: () => parseSseFrames(chunks.join("")),
@@ -156,7 +157,9 @@ describe("createLiveEventBus", () => {
     const cap = captureSse();
     const { connectionId } = bus.addConnection(cap.send);
 
-    bus.connection(connectionId).prependNode("Comment", 5, { id: 5 });
+    const handle = bus.connection(connectionId);
+    expect(handle).toBeDefined();
+    handle!.prependNode("Comment", 5, { id: 5 });
     const frames = cap.frames().filter((f) => f.event === "entity.create");
     expect(frames).toHaveLength(1);
     const payload = JSON.parse(frames[0]?.data ?? "{}");
@@ -167,7 +170,9 @@ describe("createLiveEventBus", () => {
     const bus = createLiveEventBus();
     const cap = captureSse();
     const { connectionId } = bus.addConnection(cap.send);
-    bus.connection(connectionId).deleteEdge("Comment", 5);
+    const handle = bus.connection(connectionId);
+    expect(handle).toBeDefined();
+    handle!.deleteEdge("Comment", 5);
     const frames = cap.frames().filter((f) => f.event === "entity.delete");
     expect(frames).toHaveLength(1);
   });
