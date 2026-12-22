@@ -172,7 +172,7 @@ function PostBody(props: { postId: string }) {
 
 export function PostPanel(props: { postId: string }) {
   return (
-    <Errored fallback={(err, reset) => <button onClick={reset}>Error: {String(err)}</button>}>
+    <Errored fallback={(err, reset) => <button onClick={reset}>Error: {String(err())}</button>}>
       <Loading fallback={<p>Loading post…</p>}>
         <PostBody postId={props.postId} />
       </Loading>

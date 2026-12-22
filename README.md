@@ -560,7 +560,7 @@ function PostDetails(props: { postId: string }) {
 export function App() {
   return (
     <DbProvider db={db}>
-      <Errored fallback={(err) => <p>Error: {String(err)}</p>}>
+      <Errored fallback={(err) => <p>Error: {String(err())}</p>}>
         <Loading fallback={<p>Loading post…</p>}>
           <PostDetails postId="post_1" />
         </Loading>
