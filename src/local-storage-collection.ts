@@ -1,15 +1,24 @@
 import {
   createCollection,
+  DuplicateKeyError,
+  DuplicateKeySyncError,
   localStorageCollectionOptions,
   type Collection,
   type DeleteMutationFnParams,
+  type InferSchemaOutput,
   type InsertMutationFnParams,
   type LocalStorageCollectionConfig,
   type LocalStorageCollectionUtils,
   type UpdateMutationFnParams,
 } from "@tanstack/db";
 import { nativeCollection, type EntityId, type DbCollectionStatus } from "./collection.ts";
-import { queryCollection as defineQueryCollection, type QueryCollectionDefinition } from "./db.ts";
+import {
+  queryCollection as defineQueryCollection,
+  type QueryCollectionDefinition,
+} from "./collection-definition.ts";
+import { readDebugValues } from "./internal/confirmed-state.ts";
+import { replaceDraft } from "./internal/sanitize.ts";
+import { wrapSchemaForCollection } from "./internal/validation.ts";
 import type { StandardSchemaV1 } from "./schema.ts";
 
 /** Sugar for the `onInsert`/`onUpdate`/`onDelete` hooks of the local
@@ -37,13 +46,28 @@ export type LocalStorageDbCollectionOptions<
   TKey extends string | number = string | number,
 > = Omit<
   LocalStorageCollectionConfig<Value, StandardSchemaV1<unknown, Value>, TKey>,
-  "getKey" | "schema" | "storageKey" | "onInsert" | "onUpdate" | "onDelete"
+  "getKey" | "schema" | "storageKey"
 > & {
   readonly storageKey: string;
   readonly getKey?: (value: Value) => TKey;
   readonly schema?: StandardSchemaV1<unknown, Value>;
   readonly mutations?: LocalStorageDbCollectionMutations<Value>;
 };
+
+function getDefaultLocalStorage(): Storage | undefined {
+  try {
+    const candidate =
+      typeof window !== "undefined" && window.localStorage
+        ? window.localStorage
+        : globalThis.localStorage;
+    if (candidate && typeof candidate.getItem === "function") {
+      return candidate;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Build a {@link QueryCollectionDefinition} for an entity persisted in
@@ -91,40 +115,80 @@ export function localStorageCollection<Value extends Record<string, unknown>>(
       const insertMutation = mutations?.insert;
       const updateMutation = mutations?.update;
       const deleteMutation = mutations?.delete;
-      const engine = createCollection(
-        localStorageCollectionOptions({
-          ...config,
-          id: config.id ?? entityName,
-          storageKey,
-          getKey: (getKeyOverride ?? ((value: Value) => value[key] as EntityId)) as never,
-          schema: (schemaOverride ?? schema) as never,
-          onInsert: insertMutation
-            ? async ({ transaction }: InsertMutationFnParams<Value, EntityId>) => {
-                await insertMutation(
-                  transaction.mutations.map((mutation) => mutation.modified as Value),
-                );
-              }
-            : undefined,
-          onUpdate: updateMutation
-            ? async ({ transaction }: UpdateMutationFnParams<Value, EntityId>) => {
-                await updateMutation(
-                  transaction.mutations.map((mutation) => ({
-                    id: mutation.key,
-                    changes: mutation.changes as Partial<Value>,
-                  })),
-                );
-              }
-            : undefined,
-          onDelete: deleteMutation
-            ? async ({ transaction }: DeleteMutationFnParams<Value, EntityId>) => {
-                await deleteMutation(transaction.mutations.map((mutation) => mutation.key));
-              }
-            : undefined,
-        } as never),
+      const getKey = getKeyOverride ?? ((value: Value) => value[key] as EntityId);
+      const wrappedSchema = wrapSchemaForCollection(schemaOverride ?? schema);
+      const onInsert =
+        config.onInsert ??
+        (insertMutation
+          ? async ({ transaction }: InsertMutationFnParams<Value, EntityId>) => {
+              await insertMutation(transaction.mutations.map((mutation) => mutation.modified));
+            }
+          : undefined);
+      const onUpdate =
+        config.onUpdate ??
+        (updateMutation
+          ? async ({ transaction }: UpdateMutationFnParams<Value, EntityId>) => {
+              await updateMutation(
+                transaction.mutations.map((mutation) => ({
+                  id: mutation.key,
+                  changes: mutation.changes,
+                })),
+              );
+            }
+          : undefined);
+      const onDelete =
+        config.onDelete ??
+        (deleteMutation
+          ? async ({ transaction }: DeleteMutationFnParams<Value, EntityId>) => {
+              await deleteMutation(transaction.mutations.map((mutation) => mutation.key));
+            }
+          : undefined);
+      const engine = (
+        wrappedSchema
+          ? (() => {
+              const lsConfig: LocalStorageCollectionConfig<
+                Value,
+                StandardSchemaV1<unknown, Value>,
+                EntityId
+              > & {
+                schema: StandardSchemaV1<unknown, Value>;
+              } = {
+                ...config,
+                id: config.id ?? entityName,
+                storageKey,
+                getKey,
+                schema: wrappedSchema,
+                onInsert,
+                onUpdate,
+                onDelete,
+              };
+              return createCollection(
+                localStorageCollectionOptions(
+                  lsConfig as LocalStorageCollectionConfig<
+                    InferSchemaOutput<StandardSchemaV1<unknown, Value>>,
+                    StandardSchemaV1<unknown, Value>,
+                    EntityId
+                  > & {
+                    schema: StandardSchemaV1<unknown, Value>;
+                  },
+                ),
+              );
+            })()
+          : createCollection(
+              localStorageCollectionOptions<Value, EntityId>({
+                ...config,
+                id: config.id ?? entityName,
+                storageKey,
+                getKey,
+                onInsert,
+                onUpdate,
+                onDelete,
+              }),
+            )
       ) as Collection<Value, EntityId> & {
         readonly utils: LocalStorageCollectionUtils;
       };
-      const storage = config.storage ?? globalThis.localStorage;
+      const storage = config.storage ?? getDefaultLocalStorage();
 
       return nativeCollection<Value>(key, engine, {
         dehydrate: (_engine) => {
@@ -137,12 +201,26 @@ export function localStorageCollection<Value extends Record<string, unknown>>(
             return [];
           }
         },
+        dehydrateDebug: readDebugValues,
         hydrate: (engine, values) => {
           for (const value of values) {
+            const id = value[key] as EntityId;
+            if (engine.get(id)) {
+              engine.update(id, (draft) => {
+                replaceDraft(draft, value);
+              });
+              continue;
+            }
             try {
-              engine.insert(value as never);
-            } catch {
-              engine.update(value[key] as EntityId, () => value);
+              engine.insert(value);
+            } catch (error) {
+              if (error instanceof DuplicateKeyError || error instanceof DuplicateKeySyncError) {
+                engine.update(id, (draft) => {
+                  replaceDraft(draft, value);
+                });
+                continue;
+              }
+              throw error;
             }
           }
         },

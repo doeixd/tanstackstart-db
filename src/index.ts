@@ -1,4 +1,4 @@
-export { createStartDb, createStartDbFromSchema, queryCollection } from "./db.ts";
+export { createStartDb, createStartDbFromSchema } from "./db.ts";
 export type {
   DbActions,
   GeneratedEntityActions,
@@ -7,11 +7,11 @@ export type {
   DbQueryBundle,
   DbQueryBundleContext,
   DbQueryBundleStage,
-  QueryCollectionDefinition,
-  QueryCollectionOptions,
   StartDb,
   SubmissionsApi,
 } from "./db.ts";
+export { queryCollection } from "./collection-definition.ts";
+export type { QueryCollectionDefinition, QueryCollectionOptions } from "./collection-definition.ts";
 export {
   defineProjection,
   defineView,
@@ -27,10 +27,11 @@ export { DbQuerySpec, queryFactory } from "./query.ts";
 export type { DbInfiniteList, DbList, InferDbQueryResult, QueryFactory } from "./query.ts";
 export { createInfiniteQuery, isDbInfiniteQuerySpec } from "./infinite.ts";
 export type { DbInfiniteQuerySpec, DbInfiniteState, InfiniteOptions } from "./infinite.ts";
-export { createAction, createActionTracker, DbActionError, isDbActionError } from "./action.ts";
+export { createAction, createActionTracker } from "./action.ts";
 export type {
   ActionContext,
   ActionDefinition,
+  ActionInputValidator,
   ActionTracker,
   DbAction,
   InferDbActionInput,
@@ -58,6 +59,7 @@ export type { DbActionStatus, DbActionSubmission } from "./transaction.ts";
 export { dehydrateDb, hydrateDb, preloadDb } from "./hydrate.ts";
 export type { DbSnapshot, DbSnapshotMode, DehydrateDbOptions } from "./hydrate.ts";
 export {
+  DbActionError,
   DbAuthError,
   DbConflictError,
   DbHydrationError,
@@ -65,10 +67,12 @@ export {
   DbOfflineError,
   DbPreloadError,
   DbRouteError,
+  isDbActionError,
   isDbAuthError,
   isDbConflictError,
   isDbHydrationError,
   isDbNotFound,
+  isDbNotFoundError,
   isDbOfflineError,
   isDbPreloadError,
   isDbRouteError,

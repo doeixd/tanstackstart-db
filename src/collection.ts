@@ -1,9 +1,13 @@
 import {
+  BasicIndex,
   createCollection,
   localOnlyCollectionOptions,
   type Collection,
   type Transaction,
 } from "@tanstack/db";
+import { readConfirmedValues, readDebugValues } from "./internal/confirmed-state.ts";
+import { replaceDraft, stripVirtualPropsShallow } from "./internal/sanitize.ts";
+import { wrapSchemaForCollection } from "./internal/validation.ts";
 import type { StandardSchemaV1 } from "./schema.ts";
 
 /** Row identifier accepted by the optimistic cache and collection
@@ -33,37 +37,6 @@ export interface DbCollectionStatus {
   readonly isRefetching?: boolean;
   readonly isStale?: boolean;
   readonly error?: unknown;
-}
-
-const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function isSafeKey(key: string): boolean {
-  return !DANGEROUS_KEYS.has(key);
-}
-
-function stripVirtualProps<Value extends Record<string, unknown>>(value: Value): Value {
-  const result: Record<string, unknown> = {};
-  for (const [key, nested] of Object.entries(value)) {
-    if (!isSafeKey(key) || key.startsWith("$") || nested === undefined) continue;
-    result[key] = nested;
-  }
-  return result as Value;
-}
-
-function replaceDraft(draft: Record<string, unknown>, next: Record<string, unknown>): void {
-  for (const key of Object.keys(draft)) {
-    if (
-      isSafeKey(key) &&
-      !key.startsWith("$") &&
-      !Object.prototype.hasOwnProperty.call(next, key)
-    ) {
-      draft[key] = undefined;
-    }
-  }
-  for (const [key, value] of Object.entries(next)) {
-    if (!isSafeKey(key) || key.startsWith("$")) continue;
-    draft[key] = value;
-  }
 }
 
 /**
@@ -116,8 +89,28 @@ export interface DbCollection<Value extends Record<string, unknown>> {
  * state and write-through semantics. `status` defaults to `{}`. */
 export interface NativeCollectionOptions<Value extends Record<string, unknown>> {
   readonly dehydrate?: (engine: Collection<Value, EntityId>) => ReadonlyArray<Value> | undefined;
+  readonly dehydrateDebug?: (
+    engine: Collection<Value, EntityId>,
+  ) => ReadonlyArray<Value> | undefined;
   readonly hydrate?: (engine: Collection<Value, EntityId>, values: ReadonlyArray<Value>) => void;
   readonly status?: (engine: Collection<Value, EntityId>) => DbCollectionStatus;
+}
+
+function readEngineStatus<Value extends Record<string, unknown>>(
+  engine: Collection<Value, EntityId>,
+): DbCollectionStatus {
+  const status = engine.status;
+  const engineError = "error" in engine ? engine.error : undefined;
+  const isLoadingError = "isLoadingError" in engine && Boolean(engine.isLoadingError);
+  const isCrashed = "isCrashed" in engine && Boolean(engine.isCrashed);
+  return {
+    ...(status === "loading" ? { isLoading: true } : {}),
+    ...(status === "error" || status === "crashed" || isLoadingError || isCrashed
+      ? {
+          error: engineError ?? new Error(`Collection "${engine.id}" entered "${status}" state.`),
+        }
+      : {}),
+  };
 }
 
 export class NativeCollection<
@@ -131,15 +124,22 @@ export class NativeCollection<
 
   get(id: EntityId): Value | undefined {
     const value = this.engine.get(id) as Value | undefined;
-    return value ? stripVirtualProps(value) : undefined;
+    return value ? stripVirtualPropsShallow(value) : undefined;
   }
 
   values(): ReadonlyArray<Value> {
-    return [...this.engine.values()].map((value) => stripVirtualProps(value as Value));
+    return [...this.engine.values()].map((value) => stripVirtualPropsShallow(value as Value));
   }
 
   dehydrate(): ReadonlyArray<Value> | undefined {
-    return this.options.dehydrate?.(this.engine)?.map(stripVirtualProps);
+    return this.options.dehydrate?.(this.engine)?.map(stripVirtualPropsShallow);
+  }
+
+  dehydrateDebug(): ReadonlyArray<Value> | undefined {
+    const values = this.options.dehydrateDebug
+      ? this.options.dehydrateDebug(this.engine)
+      : this.options.dehydrate?.(this.engine);
+    return values?.map(stripVirtualPropsShallow);
   }
 
   hydrate(values: ReadonlyArray<Value>): void {
@@ -147,11 +147,14 @@ export class NativeCollection<
   }
 
   status(): DbCollectionStatus {
-    return this.options.status?.(this.engine) ?? {};
+    return {
+      ...readEngineStatus(this.engine),
+      ...this.options.status?.(this.engine),
+    };
   }
 
   insert(value: Value): DbMutationResult<Value> {
-    return { value, transaction: this.engine.insert(value as never) };
+    return { value, transaction: this.engine.insert(value) };
   }
 
   update(id: EntityId, updater: (value: Value) => Value): DbMutationResult<Value> {
@@ -224,26 +227,40 @@ export class TanStackCollection<
     initialValues: ReadonlyArray<Value> = [],
     schema?: StandardSchemaV1<unknown, Value>,
   ) {
-    this.engine = createCollection(
-      localOnlyCollectionOptions({
-        getKey: (value: Value) => value[this.key] as EntityId,
-        initialData: [...initialValues],
-        schema,
-      } as never),
+    const wrappedSchema = wrapSchemaForCollection(schema);
+    this.engine = (
+      wrappedSchema
+        ? createCollection(
+            localOnlyCollectionOptions({
+              getKey: (value) => value[this.key] as EntityId,
+              initialData: [...initialValues],
+              schema: wrappedSchema,
+              autoIndex: "eager",
+              defaultIndexType: BasicIndex,
+            }),
+          )
+        : createCollection(
+            localOnlyCollectionOptions<Value, EntityId>({
+              getKey: (value) => value[this.key] as EntityId,
+              initialData: [...initialValues],
+              autoIndex: "eager",
+              defaultIndexType: BasicIndex,
+            }),
+          )
     ) as Collection<Value, EntityId>;
   }
 
   get(id: EntityId): Value | undefined {
     const value = this.engine.get(id) as Value | undefined;
-    return value ? stripVirtualProps(value) : undefined;
+    return value ? stripVirtualPropsShallow(value) : undefined;
   }
 
   values(): ReadonlyArray<Value> {
-    return [...this.engine.values()].map((value) => stripVirtualProps(value as Value));
+    return [...this.engine.values()].map((value) => stripVirtualPropsShallow(value as Value));
   }
 
   confirmedValues(): ReadonlyArray<Value> {
-    return [...this.engine._state.syncedData.values()].map((value) => stripVirtualProps(value));
+    return readConfirmedValues(this.engine) ?? [];
   }
 
   dehydrate(): ReadonlyArray<Value> {
@@ -251,7 +268,11 @@ export class TanStackCollection<
   }
 
   dehydrateDebug(): ReadonlyArray<Value> {
-    return this.values();
+    return readDebugValues(this.engine) ?? this.values();
+  }
+
+  status(): DbCollectionStatus {
+    return readEngineStatus(this.engine);
   }
 
   hydrate(values: ReadonlyArray<Value>): void {
@@ -266,7 +287,7 @@ export class TanStackCollection<
   }
 
   insert(value: Value): DbMutationResult<Value> {
-    return { value, transaction: this.engine.insert(value as never) };
+    return { value, transaction: this.engine.insert(value) };
   }
 
   update(id: EntityId, updater: (value: Value) => Value): DbMutationResult<Value> {

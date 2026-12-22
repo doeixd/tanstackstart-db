@@ -2,18 +2,52 @@
  * Thrown by route loaders when a query resolves to no result for a
  * non-optional spec (e.g. `q.post.byId(id).required()`).
  */
-export class DbRouteError extends Error {}
+export class DbRouteError extends Error {
+  readonly name = "DbRouteError";
+}
 
 /**
  * Thrown by `.required()` query specs and by route loaders when a query
  * returns `null` or `undefined`. Carries no `cause`; the original key is
  * available through the surrounding context.
  */
-export class DbNotFoundError extends Error {}
+export class DbNotFoundError extends Error {
+  readonly name = "DbNotFoundError";
+}
+
+/**
+ * The error type thrown by failed actions. Wraps the original cause
+ * (any thrown value, including non-Error values) so callers can
+ * distinguish user code from framework code with
+ * {@link isDbActionError}.
+ *
+ * @example
+ * ```ts
+ * try {
+ *   await likePost({ postId: "post_1" });
+ * } catch (error) {
+ *   if (isDbActionError(error)) {
+ *     console.error("Action failed:", error.cause);
+ *   }
+ * }
+ * ```
+ */
+export class DbActionError extends Error {
+  readonly name: string = "DbActionError";
+  constructor(
+    message: string,
+    readonly cause?: unknown,
+  ) {
+    super(message, { cause });
+  }
+}
 
 /** Thrown by `authorize(...)` action hooks when the gate returns `false`. */
-export class DbAuthError extends Error {
+export class DbAuthError extends DbActionError {
   readonly name = "DbAuthError";
+  constructor(message = "Action authorization failed.", cause?: unknown) {
+    super(message, cause);
+  }
 }
 
 /** Thrown by `preloadDb(...)` when one of the queries rejects during a
@@ -24,7 +58,7 @@ export class DbPreloadError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 
@@ -37,7 +71,7 @@ export class DbHydrationError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 
@@ -56,7 +90,7 @@ export class DbConflictError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 
@@ -74,7 +108,7 @@ export class DbOfflineError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 
@@ -84,6 +118,11 @@ export const isDbRouteError = (error: unknown): error is DbRouteError =>
 /** Type-guard for {@link DbNotFoundError}. */
 export const isDbNotFound = (error: unknown): error is DbNotFoundError =>
   error instanceof DbNotFoundError;
+/** Alias for {@link isDbNotFound}. */
+export const isDbNotFoundError = isDbNotFound;
+/** Type-guard for {@link DbActionError}. */
+export const isDbActionError = (error: unknown): error is DbActionError =>
+  error instanceof DbActionError;
 /** Type-guard for {@link DbAuthError}. */
 export const isDbAuthError = (error: unknown): error is DbAuthError => error instanceof DbAuthError;
 /** Type-guard for {@link DbPreloadError}. */

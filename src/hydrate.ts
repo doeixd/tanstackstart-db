@@ -1,5 +1,6 @@
 import type { StartDb } from "./db.ts";
 import { DbHydrationError, DbPreloadError } from "./errors.ts";
+import { isPlainObject } from "./internal/sanitize.ts";
 import type { DbSchema } from "./schema.ts";
 
 /**
@@ -98,15 +99,57 @@ export function hydrateDb<Schema extends DbSchema, Actions extends Record<string
   db: StartDb<Schema, Actions>,
   snapshot: DbSnapshot,
 ): void {
+  if (!snapshot || !isPlainObject(snapshot.collections)) {
+    throw new DbHydrationError("Invalid hydration snapshot: expected `collections` object.");
+  }
   for (const [name, values] of Object.entries(snapshot.collections)) {
+    if (!Object.prototype.hasOwnProperty.call(db.collections, name)) continue;
     const collection = db.collections[name];
     if (!collection) continue;
+    if (!Array.isArray(values)) {
+      throw new DbHydrationError(
+        `Failed to hydrate collection "${name}": expected an array of rows.`,
+      );
+    }
     try {
       collection.hydrate?.(values as never);
     } catch (error) {
       throw new DbHydrationError(`Failed to hydrate collection "${name}".`, error);
     }
   }
+}
+
+/** Options for {@link preloadDb}. */
+export interface PreloadDbOptions {
+  readonly signal?: AbortSignal;
+}
+
+function getAbortError(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException("Aborted", "AbortError");
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(getAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(getAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -125,11 +168,24 @@ export function hydrateDb<Schema extends DbSchema, Actions extends Record<string
  * ```
  */
 export async function preloadDb(
-  queries: ReadonlyArray<{ readonly execute: () => Promise<unknown> }>,
+  queries: ReadonlyArray<{
+    readonly execute: (options?: { readonly signal?: AbortSignal }) => Promise<unknown>;
+  }>,
+  options?: PreloadDbOptions,
 ): Promise<void> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw getAbortError(signal);
+  }
   try {
-    await Promise.all(queries.map((query) => query.execute()));
+    const allPromise = Promise.all(
+      queries.map((query) => query.execute(signal ? { signal } : undefined)),
+    );
+    await raceWithAbort(allPromise, signal);
   } catch (error) {
+    if (signal?.aborted) {
+      throw getAbortError(signal);
+    }
     throw new DbPreloadError("Failed to preload database queries.", error);
   }
 }

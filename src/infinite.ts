@@ -1,8 +1,15 @@
+import { dbInfiniteSymbol } from "./internal/symbols.ts";
 import type { DbQuerySpec } from "./query.ts";
+
+const disposeSymbol: typeof Symbol.dispose = (
+  typeof (Symbol as { readonly dispose?: symbol }).dispose === "symbol"
+    ? Symbol.dispose
+    : Symbol.for("Symbol.dispose")
+) as typeof Symbol.dispose;
 
 /** Brand symbol used to detect {@link DbInfiniteQuerySpec} values at
  * runtime. Mirrors `dbViewSymbol` for views. */
-export const dbInfiniteSymbol = Symbol("tanstackstart-db.infinite");
+export { dbInfiniteSymbol };
 
 /**
  * Options for cursor-based pagination. A page is a `DbQuerySpec<Page>`;
@@ -105,6 +112,9 @@ export interface DbInfiniteQuerySpec<Page, Param> {
   /** Release retained subscriptions. Subsequent `loadMore()` calls
    * fail. Safe to call multiple times. */
   dispose(): void;
+  /** Standard explicit resource management hook (`using q = ...`). Delegates
+   * to {@link dispose}. */
+  [Symbol.dispose](): void;
 }
 
 /**
@@ -134,14 +144,16 @@ export function createInfiniteQuery<Page, Param>(
 ): DbInfiniteQuerySpec<Page, Param> {
   type State = DbInfiniteState<Page, Param>;
   const listeners = new Set<(state: State) => void>();
+  const pendingLoadRejecters = new Set<(error: Error) => void>();
   let state: State = { status: "loading" };
   let pageUnsubscribers: Array<() => void> = [];
   let isLoadingNext = false;
+  let started = false;
   let disposed = false;
 
   const notify = (next: State) => {
     state = next;
-    for (const listener of listeners) listener(next);
+    for (const listener of Array.from(listeners)) listener(next);
   };
 
   const subscribePage = (
@@ -155,11 +167,11 @@ export function createInfiniteQuery<Page, Param>(
       void spec
         .execute()
         .then((value) => {
-          if (cancelled) return;
+          if (cancelled || disposed) return;
           onPage(value);
         })
         .catch((error: unknown) => {
-          if (cancelled) return;
+          if (cancelled || disposed) return;
           onError(error);
         });
       const cancel = () => {
@@ -168,17 +180,26 @@ export function createInfiniteQuery<Page, Param>(
       pageUnsubscribers.push(cancel);
       return cancel;
     }
-    const unsubscribe = spec.subscribe(onPage, onError);
+    const unsubscribe = spec.subscribe(
+      (value) => {
+        if (!disposed) onPage(value);
+      },
+      (error) => {
+        if (!disposed) onError(error);
+      },
+    );
     pageUnsubscribers.push(unsubscribe);
     return unsubscribe;
   };
 
-  const startInitial = () => {
+  const ensureStarted = () => {
+    if (started || disposed) return;
+    started = true;
     let firstPageValue: Page | undefined;
     let firstError: unknown;
     let resolved = false;
     const finish = () => {
-      if (resolved) return;
+      if (resolved || disposed) return;
       resolved = true;
       if (firstError !== undefined) {
         notify({ status: "error", error: firstError });
@@ -204,13 +225,15 @@ export function createInfiniteQuery<Page, Param>(
       (value) => {
         firstPageValue = value;
         if (resolved) {
-          // Live update on the first page; surface it.
           const previous = state;
           if (previous.status === "ready") {
             const nextPages = [value, ...previous.pages.slice(1)];
+            const lastPage = nextPages[nextPages.length - 1] as Page;
+            const nextParam = options.getNextPageParam(lastPage, nextPages);
             notify({
               ...previous,
               pages: nextPages,
+              hasNextPage: nextParam != null,
             });
           }
         } else {
@@ -229,37 +252,52 @@ export function createInfiniteQuery<Page, Param>(
     if (state.status !== "ready") {
       return Promise.reject(new Error("Cannot load more pages before the first page resolves."));
     }
-    const currentState = state;
-    if (!currentState.hasNextPage || isLoadingNext) return Promise.resolve();
-    const lastPage = currentState.pages[currentState.pages.length - 1] as Page;
-    const nextParam = options.getNextPageParam(lastPage, currentState.pages);
+    if (!state.hasNextPage || isLoadingNext) return Promise.resolve();
+    const lastPage = state.pages[state.pages.length - 1] as Page;
+    const nextParam = options.getNextPageParam(lastPage, state.pages);
     if (nextParam == null) {
-      notify({ ...currentState, hasNextPage: false });
+      notify({ ...state, hasNextPage: false });
       return Promise.resolve();
     }
+    const targetPageIndex = state.pages.length;
     isLoadingNext = true;
-    notify({ ...currentState, isLoadingNext: true });
+    notify({ ...state, isLoadingNext: true });
     return new Promise<void>((resolve, reject) => {
       let nextValue: Page | undefined;
       let nextError: unknown;
       let resolved = false;
-      const finish = () => {
+      const cancelOnDispose = (err: Error) => {
         if (resolved) return;
         resolved = true;
         isLoadingNext = false;
+        reject(err);
+      };
+      pendingLoadRejecters.add(cancelOnDispose);
+      const finish = () => {
+        if (resolved) return;
+        resolved = true;
+        pendingLoadRejecters.delete(cancelOnDispose);
+        isLoadingNext = false;
+        const latest = state;
+        if (latest.status !== "ready") {
+          reject(nextError ?? new Error("Infinite query state changed while loading next page."));
+          return;
+        }
         if (nextError !== undefined) {
-          notify({ ...currentState, isLoadingNext: false, error: nextError });
+          notify({ ...latest, isLoadingNext: false, error: nextError });
           reject(nextError);
           return;
         }
         if (nextValue === undefined) {
           const error = new Error("Next page resolved to no value.");
-          notify({ ...currentState, isLoadingNext: false, error });
+          notify({ ...latest, isLoadingNext: false, error });
           reject(error);
           return;
         }
-        const pages = [...currentState.pages, nextValue];
-        const pageParams = [...currentState.pageParams, nextParam];
+        // Use the LATEST `state` (not a stale snapshot captured before the async load)
+        // so live updates to earlier pages are never overwritten.
+        const pages = [...latest.pages, nextValue];
+        const pageParams = [...latest.pageParams, nextParam];
         const following = options.getNextPageParam(nextValue, pages);
         notify({
           status: "ready",
@@ -274,7 +312,23 @@ export function createInfiniteQuery<Page, Param>(
         nextParam,
         (value) => {
           nextValue = value;
-          finish();
+          if (resolved) {
+            // Live update on page >= 1: update that page in place without overwriting others.
+            const latest = state;
+            if (latest.status === "ready" && targetPageIndex < latest.pages.length) {
+              const nextPages = latest.pages.slice();
+              nextPages[targetPageIndex] = value;
+              const last = nextPages[nextPages.length - 1] as Page;
+              const following = options.getNextPageParam(last, nextPages);
+              notify({
+                ...latest,
+                pages: nextPages,
+                hasNextPage: following != null,
+              });
+            }
+          } else {
+            finish();
+          }
         },
         (error) => {
           nextError = error;
@@ -294,36 +348,46 @@ export function createInfiniteQuery<Page, Param>(
       onChange(next);
     };
     listeners.add(wrapped);
+    if (!started) {
+      ensureStarted();
+    } else if (state.status !== "loading") {
+      wrapped(state);
+    }
     return () => {
       listeners.delete(wrapped);
     };
   };
 
-  const firstPage = (): Promise<Page> => {
-    if (disposed) return Promise.reject(new Error("Infinite query was disposed."));
-    return new Promise<Page>((resolve, reject) => {
-      const unsubscribe = options.pageSpec(options.initialPageParam).subscribe(
-        (value) => {
-          unsubscribe();
-          resolve(value);
-        },
-        (error) => {
-          unsubscribe();
-          reject(error);
-        },
-      );
-    });
+  const firstPage = async (): Promise<Page> => {
+    if (disposed) throw new Error("Infinite query was disposed.");
+    const value = await options.pageSpec(options.initialPageParam).execute();
+    if (!disposed && state.status === "loading") {
+      const pages: Array<Page> = [value];
+      const pageParams: Array<Param> = [options.initialPageParam];
+      const nextParam = options.getNextPageParam(value, pages);
+      notify({
+        status: "ready",
+        pages,
+        pageParams,
+        hasNextPage: nextParam != null,
+        isLoadingNext: false,
+      });
+    }
+    return value;
   };
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    const err = new Error("Infinite query was disposed.");
+    for (const rejectPending of Array.from(pendingLoadRejecters)) {
+      rejectPending(err);
+    }
+    pendingLoadRejecters.clear();
     for (const unsubscribe of pageUnsubscribers) unsubscribe();
     pageUnsubscribers = [];
     listeners.clear();
   };
-
-  startInitial();
 
   const spec: DbInfiniteQuerySpec<Page, Param> = {
     [dbInfiniteSymbol]: true,
@@ -335,6 +399,7 @@ export function createInfiniteQuery<Page, Param>(
     subscribe,
     firstPage,
     dispose,
+    [disposeSymbol]: dispose,
   };
   return spec;
 }

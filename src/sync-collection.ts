@@ -1,6 +1,11 @@
 import { type Collection, DuplicateKeyError, DuplicateKeySyncError } from "@tanstack/db";
 import { nativeCollection, type EntityId } from "./collection.ts";
-import { queryCollection as defineQueryCollection, type QueryCollectionDefinition } from "./db.ts";
+import {
+  queryCollection as defineQueryCollection,
+  type QueryCollectionDefinition,
+} from "./collection-definition.ts";
+import { readConfirmedValues, readDebugValues } from "./internal/confirmed-state.ts";
+import { replaceDraft } from "./internal/sanitize.ts";
 
 /** Options for {@link syncCollection}. Pass a pre-built TanStack DB
  * `Collection<Value, TKey>` (Electric, PowerSync, custom sync, etc.)
@@ -27,11 +32,13 @@ export type SyncDbCollectionOptions<
 function defaultDehydrate<Value extends Record<string, unknown>>(
   engine: Collection<Value, EntityId>,
 ): ReadonlyArray<Value> | undefined {
-  try {
-    return [...engine._state.syncedData.values()] as Value[];
-  } catch {
-    return undefined;
-  }
+  return readConfirmedValues(engine);
+}
+
+function defaultDehydrateDebug<Value extends Record<string, unknown>>(
+  engine: Collection<Value, EntityId>,
+): ReadonlyArray<Value> | undefined {
+  return readDebugValues(engine);
 }
 
 function defaultHydrate<Value extends Record<string, unknown>>(
@@ -40,15 +47,19 @@ function defaultHydrate<Value extends Record<string, unknown>>(
   key: string,
 ): void {
   for (const value of values) {
-    const id = value[key] as EntityId;
+    const rawId = value[key];
+    if (rawId === undefined || rawId === null) {
+      throw new Error(`[tanstackstart-db] defaultHydrate: value is missing key "${key}".`);
+    }
+    const id = rawId as EntityId;
     if (engine.get(id)) {
       engine.update(id, (draft) => {
-        Object.assign(draft, value);
+        replaceDraft(draft, value);
       });
       continue;
     }
     try {
-      engine.insert(value as never);
+      engine.insert(value);
     } catch (error) {
       if (error instanceof DuplicateKeyError || error instanceof DuplicateKeySyncError) {
         // Best-effort: a concurrent sync may have inserted this row
@@ -56,7 +67,7 @@ function defaultHydrate<Value extends Record<string, unknown>>(
         // through to an `update` so the snapshot row wins.
         if (!engine.get(id)) throw error;
         engine.update(id, (draft) => {
-          Object.assign(draft, value);
+          replaceDraft(draft, value);
         });
         continue;
       }
@@ -83,7 +94,7 @@ function defaultHydrate<Value extends Record<string, unknown>>(
  * @example
  * ```ts
  * import { electricCollectionOptions } from "@tanstack/electric-db-collection";
- * import { syncCollection } from "tanstackstart-db";
+ * import { syncCollection } from "@doeixd/tanstackstart-db/sync-collection";
  *
  * const posts = syncCollection<Post>("post", {
  *   engine: createCollection(electricCollectionOptions({
@@ -100,14 +111,15 @@ export function syncCollection<Value extends Record<string, unknown>>(
   entityName: string,
   options: SyncDbCollectionOptions<Value>,
 ): QueryCollectionDefinition<Value> {
-  const engine = options.engine as unknown as Collection<Value, EntityId>;
+  const { engine, dehydrate: customDehydrate, hydrate: customHydrate } = options;
   return defineQueryCollection<Value>(entityName, {
     createCollection: ({ key }) =>
       nativeCollection<Value>(options.key ?? key, engine, {
-        dehydrate: options.dehydrate ? () => options.dehydrate!(options.engine) : defaultDehydrate,
-        hydrate: options.hydrate
-          ? (_target, values) => options.hydrate!(options.engine, values)
+        dehydrate: customDehydrate ? () => customDehydrate(engine) : defaultDehydrate,
+        dehydrateDebug: customDehydrate ? () => customDehydrate(engine) : defaultDehydrateDebug,
+        hydrate: customHydrate
+          ? (_target, values) => customHydrate(engine, values)
           : (target, values) => defaultHydrate(target, values, options.key ?? key),
-      }) as never,
+      }),
   });
 }

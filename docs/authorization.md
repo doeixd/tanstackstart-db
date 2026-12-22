@@ -1,10 +1,12 @@
 # Authorization
 
-Authorization is the **per-action gate** that decides whether a request
+Authorization is the **per-operation gate** that decides whether a request
 should be allowed to run. It is intentionally narrow: the package does not
-ship a role / permission system, a session manager, or a server-function
-integration. It exposes a single `authorize` hook on the action definition
-and a single `DbAuthError` to flag a denial.
+ship a role / permission system or a session manager. Instead, it provides
+composable authorization hooks across actions (`authorize`), TanStack
+Start server-function handlers (`createDbServerAction` /
+`createDbServerQuery`), and live SSE endpoints (`authenticate` /
+`authorizeSubscribe`), backed by a canonical `DbAuthError`.
 
 This document covers:
 
@@ -13,6 +15,8 @@ This document covers:
 - Patterns for shared gates (`requireUser`, `requireRole`).
 - How authorization interacts with optimistic writes, transactions, and
   `onError`.
+- Authorization hooks in `@doeixd/tanstackstart-db/server` and
+  `@doeixd/tanstackstart-db/live-server`.
 
 For the optimistic / conflict / offline contract (which lives in the same
 lifecycle), see [`docs/optimistic-conflict-offline.md`](./optimistic-conflict-offline.md).
@@ -40,9 +44,10 @@ the lifecycle. The contract is:
 
 - Return `true` (or a promise resolving to `true`) to allow the action.
 - Return `false` (or a promise resolving to `false`) to deny. The action
-  raises `DbAuthError`, the cache rolls back any optimistic work, and
-  `submission.result` rejects with `DbActionError("Action authorization
-failed.", new DbAuthError())`.
+  throws `DbAuthError("Action authorization failed.")`, rolls back any
+  optimistic work, and rejects `submission.result` directly with that
+  `DbAuthError`. Because `DbAuthError extends DbActionError`, both
+  `isDbAuthError(err)` and `isDbActionError(err)` return `true`.
 
 `authorize` is **optional**. An action without an `authorize` hook is
 unrestricted; the runtime still wraps the rest of the lifecycle in the
@@ -62,8 +67,8 @@ standard try/catch / rollback / `onError` path, but no gate runs.
 3. `run` — the action's main work. May be async. May call `setTransaction`
    to attach a native TanStack DB transaction to the submission.
 4. `invalidate` — post-success invalidation hook (after `run` resolves).
-5. `onSuccess` / `onError` — terminal hooks.
-6. `onSettled` — runs after `onSuccess` or `onError`.
+5. `onSuccess` / `onError` — terminal hooks (awaited to completion).
+6. `onSettled` — runs after `onSuccess` or `onError` finishes.
 
 If `authorize` throws (rather than returning `false`), the throw is wrapped
 in `DbActionError` and routed through the same error path as a `run`
@@ -157,26 +162,41 @@ a `DbActionSubmission` that does not touch the cache.
 
 ## 5. Authorization errors
 
+`DbAuthError` extends `DbActionError` (`class DbAuthError extends DbActionError`),
+so the action runtime preserves it directly without double-wrapping:
+
+- `isDbAuthError(error) === true`
+- `isDbActionError(error) === true`
+
 A denial surfaces through three channels:
 
-1. `submission.result` rejects with `DbActionError` whose `cause` is a
-   `DbAuthError`.
+1. `submission.result` (and `submission.persisted`) rejects directly with
+   a `DbAuthError`.
 2. `submission.status` becomes `"failed"`.
-3. The action's `onError` hook receives the same wrapped error.
+3. The action's `onError` hook receives the same `DbAuthError`.
 
-`isDbAuthError(error)` is the package's type-guard for the inner
-`DbAuthError`. Use it to distinguish a denial from a `run` failure:
+`isDbAuthError(error)` is the package's type-guard for distinguishing a
+denial from a general `run` failure:
 
 ```ts
-import { isDbAuthError } from "@doeixd/tanstackstart-db";
+import { isDbActionError, isDbAuthError } from "@doeixd/tanstackstart-db";
 
 await submission.result.catch((error) => {
-  if (isDbAuthError(error.cause)) {
+  if (isDbAuthError(error)) {
+    // Also satisfies `isDbActionError(error) === true`
     return showToast("You are not allowed to do that.");
+  }
+  if (isDbActionError(error)) {
+    return showToast("Action failed.");
   }
   throw error;
 });
 ```
+
+When crossing a TanStack Start server-function boundary, use
+`serializeDbError` and `deserializeDbError` from
+`@doeixd/tanstackstart-db/server` to preserve `DbAuthError` and its
+`cause` losslessly across JSON serialization.
 
 ---
 
@@ -202,7 +222,26 @@ override.
 
 ---
 
-## 7. Common pitfalls
+## 7. Server functions and Live SSE authorization
+
+The same authorization boundary extends to server-side entrypoints:
+
+- **TanStack Start server functions (`@doeixd/tanstackstart-db/server`)**:
+  `createDbServerAction`, `createDbServerQuery`, and `createDbServerHandler`
+  accept an `authorize({ db, input, context, signal })` hook that runs
+  after input validation and throws `DbAuthError` when it returns `false`.
+- **Live SSE transport (`@doeixd/tanstackstart-db/live-server`)**:
+  `createLiveSseHandler` and `createLiveControlHandler` accept
+  `authenticate(request)` (binding a principal to the SSE connection or
+  rejecting with `401`) and `authorizeSubscribe({ principal, entity, id,
+fields, connectionId, request })` (gating per-subscription requests with
+  `403`, with connection ownership enforced via `matchPrincipal`). See
+  [`docs/live-transport.md`](./live-transport.md) for the full security
+  configuration.
+
+---
+
+## 8. Common pitfalls
 
 - **Performing side effects in `authorize`.** `authorize` is supposed to
   be a predicate. Reading from the cache, calling the network, or

@@ -33,7 +33,8 @@ lifecycle. The two optimistic hooks are:
 
 Both hooks receive the same `ActionContext<Input>`. They are expected to
 perform the optimistic mutation; the runtime then awaits the action's
-`run` and the native transaction's `isPersisted.promise`.
+`run` and waits for the native TanStack DB 1.0+ transaction to settle via
+`transaction.when("settled")` (`awaitTransactionSettled`).
 
 The action's `run` callback may also call `setTransaction(nativeTransaction)`
 to attach a native TanStack DB transaction to the submission. The
@@ -47,23 +48,25 @@ to attach a native TanStack DB transaction to the submission. The
 
 If `run` throws, the runtime:
 
-1. Wraps the error in `DbActionError` (or re-throws the existing
-   `DbActionError`).
-2. Calls `cache.rollback()` to revert the optimistic overlays.
+1. Wraps the error in `DbActionError` (or preserves an existing
+   `DbActionError` / `DbAuthError` as-is).
+2. Calls `cache.rollback()` once to revert the optimistic overlays.
 3. Marks the submission as `"failed"`.
-4. Rejects `submission.persisted` and `submission.result` with the wrapped
+4. Awaits `onError(error, context)` before invoking `onSettled(context)`.
+5. Rejects `submission.persisted` and `submission.result` with the wrapped
    error.
-5. Invokes `onError(error, context)` and `onSettled(context)`.
 
 The cache rollback covers both the memory adapter's recorded undo
-operations and any in-flight TanStack DB transaction that has not yet been
+operations (unwound LIFO with full error aggregation if any undo step
+throws) and any in-flight TanStack DB transaction that has not yet been
 accepted via `engine.utils.acceptMutations(...)`. The native transaction
 aborts as part of the rollback; the optimistic overlay is reverted; the
 collection's confirmed state is unchanged.
 
-A non-throwing `run` resolves the submission to `"completed"`, accepts the
-native mutations, and resolves `submission.persisted`. The optimistic
-overlay is now persisted state; there is no rollback.
+A non-throwing `run` resolves the submission to `"completed"`, accepts
+native mutations only on the collections touched by the transaction, and
+resolves `submission.persisted`. The optimistic overlay is now persisted
+state; there is no rollback.
 
 ---
 
@@ -78,7 +81,7 @@ export class DbConflictError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 ```
@@ -144,7 +147,7 @@ export class DbOfflineError extends Error {
     message: string,
     readonly cause?: unknown,
   ) {
-    super(message);
+    super(message, { cause });
   }
 }
 ```
@@ -183,10 +186,12 @@ deliberate boundary so the consumer can choose between:
   persistent store and replay it later. The package exposes the
   submission's `input`, `transaction`, and `startedAt` so a queue can
   reconstruct the deferred work.
-- **Discard** — call `submission.persisted.catch(() => {})` to silence the
-  unhandled-rejection warning and let the user know the change was
-  dropped. The optimistic overlay has already been rolled back; the
-  collection's confirmed state is unchanged.
+- **Discard** — ignore the rejected submission (or explicitly handle it in
+  a `.catch(...)` branch) and let the user know the change was dropped.
+  Both `submission.result` and `submission.persisted` carry internal
+  unhandled-rejection guards so awaiting only one of them never triggers
+  spurious unhandled-rejection warnings. The optimistic overlay has
+  already been rolled back; the collection's confirmed state is unchanged.
 
 A blanket "retry on a timer" loop is **not** recommended: it will retry
 on every transient failure (including `DbConflictError`) without
@@ -206,17 +211,18 @@ const likePost = action<{ id: string }>({
     /* ... */
   },
   onError: (error, context) => {
-    const cause = (error as { cause?: unknown }).cause;
-    if (isDbAuthError(cause)) {
-      return showToast("You are not allowed to do that.");
+    if (isDbAuthError(error)) {
+      showToast("You are not allowed to do that.");
+      return;
     }
+    const cause = (error as { cause?: unknown }).cause;
     if (isDbConflictError(cause)) {
       return refetchAndPrompt(context.input);
     }
     if (isDbOfflineError(cause)) {
       return queue(context.input);
     }
-    throw error;
+    showToast("Something went wrong.");
   },
 });
 ```
@@ -260,10 +266,11 @@ getter time, so the value is the most-recently-attached one even if
   produced a native transaction. The runtime cannot infer that the
   action went through TanStack DB; the explicit `setTransaction` call
   is the contract.
-- **Re-throwing inside `onError`.** The `onError` hook is supposed to
-  return; a re-throw is treated as an unhandled rejection by the
-  surrounding promise chain. The dispatcher pattern above is the
-  recommended shape.
+- **Expecting a throw inside `onError` to change `submission.result`.**
+  Errors thrown by `onSuccess`, `onError`, or `onSettled` are isolated so
+  they never corrupt the action's own `result` promise or leak unhandled
+  rejections; supply `onHookError` (on the action or `ActionTracker`) if
+  you want to log or report hook failures.
 
 ---
 

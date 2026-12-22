@@ -6,6 +6,7 @@ import {
 } from "@tanstack/db";
 import type { LiveQueryTracker } from "./action.ts";
 import { DbNotFoundError } from "./errors.ts";
+import { stripVirtualPropsDeep } from "./internal/sanitize.ts";
 import { pickView, type DbView, type InferView } from "./view.ts";
 
 /** The cardinality of a query result.
@@ -21,6 +22,11 @@ export type QueryCardinality = "one" | "optional" | "many" | "infinite";
 /** Whether the query should subscribe to live updates or run once. */
 export type QueryMode = "live" | "static";
 
+/** Options accepted by {@link DbQuerySpec.execute}. */
+export interface QueryExecuteOptions {
+  readonly signal?: AbortSignal;
+}
+
 /** Low-level options for constructing a {@link DbQuerySpec} by hand. Most
  * callers use `q.<entity>.*`, `q.raw(...)`, or the route builder instead of
  * building specs directly. */
@@ -31,7 +37,7 @@ export interface DbQueryOptions<Result> {
   readonly key: ReadonlyArray<unknown>;
   /** A one-shot executor. Used by non-native specs (e.g. `MemoryCollection`).
    * Mutually exclusive with `query`: if both are provided, `query` wins. */
-  readonly execute?: () => Result | Promise<Result>;
+  readonly execute?: (options?: QueryExecuteOptions) => Result | Promise<Result>;
   /** A native TanStack DB query-builder closure. The result is fed to
    * `queryOnce(...)` for `execute()` and to `createLiveQueryCollection(...)`
    * for `subscribe(...)`. */
@@ -103,7 +109,16 @@ export function compileQueryFn(_collection: AnyCollection, build: (q: any) => an
  *   underlying options. For view-bound specs the type is narrowed to
  *   `InferView<View>`.
  */
-export class DbQuerySpec<Result = unknown> {
+type ProjectWithView<Result, View extends DbView> = [Result] extends [ReadonlyArray<unknown>]
+  ? ReadonlyArray<InferView<View>>
+  : undefined extends Result
+    ? InferView<View> | undefined
+    : null extends Result
+      ? InferView<View> | null
+      : InferView<View>;
+
+export class DbQuerySpec<Result = unknown, Entity extends string = string> {
+  readonly __entity?: Entity;
   readonly metadata: QueryMetadata;
   readonly queryBuilder?: NativeQueryFn;
   readonly viewBuild?: QueryBuild;
@@ -164,17 +179,21 @@ export class DbQuerySpec<Result = unknown> {
    * const post = await postCards.execute(); // InferView<typeof postCardView>
    * ```
    */
-  as<View extends DbView>(view: View): DbQuerySpec<InferView<View>> {
+  as<View extends DbView<unknown, unknown, Entity>>(
+    view: View,
+  ): DbQuerySpec<ProjectWithView<Result, View>, View["entity"]> {
     const canCompileNative = this.viewBuild !== undefined && this.viewSelect === undefined;
     if (canCompileNative && this.viewBuild) {
-      return this.copy<InferView<View>>(
+      return this.copy<ProjectWithView<Result, View>, View["entity"]>(
         {},
         {
           queryBuilder: this.viewBuild(view),
           viewSelect: (value) => {
-            if (value == null) return value as InferView<View>;
-            if (this.resolveView) return this.resolveView(view, value) as InferView<View>;
-            return pickView(view, value as never) as InferView<View>;
+            if (value == null) return value as ProjectWithView<Result, View>;
+            if (this.resolveView) {
+              return this.resolveView(view, value) as ProjectWithView<Result, View>;
+            }
+            return pickView(view, value as never) as ProjectWithView<Result, View>;
           },
           view,
           resourceKey: [...this.resourceKey, "as", serializeView(view)],
@@ -183,14 +202,14 @@ export class DbQuerySpec<Result = unknown> {
     }
     const previous = this.viewSelect;
     const resolveView = this.resolveView;
-    return this.copy<InferView<View>>(
+    return this.copy<ProjectWithView<Result, View>, View["entity"]>(
       {},
       {
         viewSelect: (value) => {
           const raw = previous ? previous(value) : value;
-          if (raw == null) return raw as InferView<View>;
-          if (resolveView) return resolveView(view, raw) as InferView<View>;
-          return pickView(view, raw as never) as InferView<View>;
+          if (raw == null) return raw as ProjectWithView<Result, View>;
+          if (resolveView) return resolveView(view, raw) as ProjectWithView<Result, View>;
+          return pickView(view, raw as never) as ProjectWithView<Result, View>;
         },
         view,
         resourceKey: [...this.resourceKey, "as", serializeView(view)],
@@ -218,9 +237,9 @@ export class DbQuerySpec<Result = unknown> {
   select<Selected>(
     selector: (value: Result) => Selected,
     cacheKey = selector.toString(),
-  ): DbQuerySpec<Selected> {
+  ): DbQuerySpec<Selected, Entity> {
     const previous = this.viewSelect ?? ((value: unknown) => value as Result);
-    return this.copy<Selected>(
+    return this.copy<Selected, Entity>(
       {},
       {
         viewSelect: (value) => selector(previous(value) as Result),
@@ -231,24 +250,33 @@ export class DbQuerySpec<Result = unknown> {
 
   /** Mark the spec as a single-value query. The executor / live
    * subscription reads the collection as a single row. */
-  one(): DbQuerySpec<Result> {
+  one(): DbQuerySpec<Result, Entity> {
     return this.copy({ cardinality: "one" });
   }
 
   /** Mark the spec as a single-value query that may resolve to
    * `undefined`. The runtime type widens to `Result | undefined`. */
-  optional(): DbQuerySpec<Result | undefined> {
-    return this.copy<Result | undefined>({ cardinality: "optional" });
+  optional(): DbQuerySpec<Result | undefined, Entity> {
+    return this.copy<Result | undefined, Entity>({ cardinality: "optional" });
   }
 
   /** Mark the spec as a list-valued query. The runtime reads the
    * collection as an array. */
-  many(): DbQuerySpec<ReadonlyArray<Result>> {
-    return this.copy<ReadonlyArray<Result>>({ cardinality: "many" });
+  many(): DbQuerySpec<
+    Result extends ReadonlyArray<unknown> ? Result : ReadonlyArray<Result>,
+    Entity
+  > {
+    return this.copy<
+      Result extends ReadonlyArray<unknown> ? Result : ReadonlyArray<Result>,
+      Entity
+    >({ cardinality: "many" });
   }
 
   /** Alias for {@link DbQuerySpec.many}. */
-  list(): DbQuerySpec<ReadonlyArray<Result>> {
+  list(): DbQuerySpec<
+    Result extends ReadonlyArray<unknown> ? Result : ReadonlyArray<Result>,
+    Entity
+  > {
     return this.many();
   }
 
@@ -261,32 +289,35 @@ export class DbQuerySpec<Result = unknown> {
    *   helper keeps the input as `unknown` metadata; consumers can
    *   cast when they read `metadata.infiniteOptions`.
    */
-  infinite<Options>(options: Options): DbQuerySpec<{ readonly pages: ReadonlyArray<Result> }> {
+  infinite<Options>(
+    options: Options,
+  ): DbQuerySpec<{ readonly pages: ReadonlyArray<Result> }, Entity> {
     const previous = this.viewSelect ?? ((value: unknown) => value as Result);
-    return this.copy<{ readonly pages: ReadonlyArray<Result> }>(
+    return this.copy<{ readonly pages: ReadonlyArray<Result> }, Entity>(
       { cardinality: "infinite", infiniteOptions: options },
       {
         viewSelect: (value) => ({ pages: [previous(value) as Result] }),
+        resourceKey: [...this.resourceKey, "infinite"],
       },
     );
   }
 
   /** Mark the spec as live (default). `subscribe` re-emits whenever a
    * source row changes. */
-  live(): DbQuerySpec<Result> {
+  live(): DbQuerySpec<Result, Entity> {
     return this.copy({ mode: "live" });
   }
 
   /** Mark the spec as static. `subscribe` resolves once with the
    * initial value and does not re-emit. */
-  static(): DbQuerySpec<Result> {
+  static(): DbQuerySpec<Result, Entity> {
     return this.copy({ mode: "static" });
   }
 
   /** Defer the query during SSR. The route builder records `deferred: true`
    * so the client knows to `useDbLiveQuery` instead of waiting for the
    * initial value. */
-  defer(): DbQuerySpec<Result> {
+  defer(): DbQuerySpec<Result, Entity> {
     return this.copy({ deferred: true });
   }
 
@@ -294,21 +325,24 @@ export class DbQuerySpec<Result = unknown> {
    * the result to the client. The route builder records
    * `preloadOnly: true` so the client omits the query from the loader
    * payload. */
-  preloadOnly(): DbQuerySpec<Result> {
+  preloadOnly(): DbQuerySpec<Result, Entity> {
     return this.copy({ preloadOnly: true });
   }
 
   /** Mark the spec as required. The runtime throws {@link DbNotFoundError}
    * if the value resolves to `null` or `undefined`. The static type
    * narrows to `NonNullable<Result>`. */
-  required(): DbQuerySpec<NonNullable<Result>> {
-    return this.copy<NonNullable<Result>>({ required: true });
+  required(): DbQuerySpec<NonNullable<Result>, Entity> {
+    return this.copy<NonNullable<Result>, Entity>(
+      { required: true },
+      { resourceKey: [...this.resourceKey, "required"] },
+    );
   }
 
   /** Tag the spec with a logical field name. The route builder and
    * the React hooks use this to look up per-field live-query
    * subscriptions. */
-  field<const Name extends string>(name: Name): DbQuerySpec<Result> {
+  field<const Name extends string>(name: Name): DbQuerySpec<Result, Entity> {
     return this.copy({ field: name });
   }
 
@@ -330,16 +364,20 @@ export class DbQuerySpec<Result = unknown> {
    * Throws {@link DbNotFoundError} if `.required()` is set and the
    * result is nullish.
    */
-  async execute(): Promise<Result> {
+  async execute(options?: QueryExecuteOptions): Promise<Result> {
+    const signal = options?.signal;
+    throwIfAborted(signal);
     const projection = this.viewSelect;
     if (this.queryBuilder) {
-      const raw = await executeNative(this.queryBuilder);
+      const raw = await raceWithAbort(executeNative(this.queryBuilder), signal);
+      throwIfAborted(signal);
       return this.requireResult(projection ? projection(raw) : (raw as Result));
     }
     if (!this.options.execute) {
       throw new Error(`Query ${JSON.stringify(this.key())} has no executor.`);
     }
-    const raw = await this.options.execute();
+    const raw = await raceWithAbort(Promise.resolve(this.options.execute(options)), signal);
+    throwIfAborted(signal);
     return this.requireResult(projection ? projection(raw) : raw);
   }
 
@@ -380,34 +418,48 @@ export class DbQuerySpec<Result = unknown> {
         onError?.(error);
       }
     };
-    const subscription = collection.subscribeChanges(() => {
-      if (this.metadata.mode === "live") emit();
-    });
+    const subscription =
+      this.metadata.mode === "live"
+        ? collection.subscribeChanges(() => {
+            if (!loading) emit();
+          })
+        : undefined;
     const unsubscribeView =
       this.metadata.mode === "live" && this.view
-        ? this.subscribeView?.(this.view, emit)
+        ? this.subscribeView?.(this.view, () => {
+            if (!loading) emit();
+          })
         : undefined;
+    const teardown = () => {
+      if (unsubscribed) return;
+      unsubscribed = true;
+      subscription?.unsubscribe();
+      unsubscribeView?.();
+      unregister?.();
+      void collection.cleanup().catch(() => {});
+    };
     void collection.preload().then(
       () => {
         loading = false;
+        this.liveQueryTracker?.notify?.();
         emit();
+        if (this.metadata.mode === "static") {
+          teardown();
+        }
       },
       (error: unknown) => {
         loading = false;
+        this.liveQueryTracker?.notify?.();
         if (!unsubscribed) onError?.(error);
+        if (this.metadata.mode === "static") {
+          teardown();
+        }
       },
     );
-    return () => {
-      if (unsubscribed) return;
-      unsubscribed = true;
-      subscription.unsubscribe();
-      unsubscribeView?.();
-      unregister?.();
-      void collection.cleanup();
-    };
+    return teardown;
   }
 
-  private copy<Next = Result>(
+  private copy<Next = Result, NextEntity extends string = Entity>(
     metadata: Partial<QueryMetadata> = {},
     extras: {
       readonly queryBuilder?: NativeQueryFn;
@@ -420,8 +472,8 @@ export class DbQuerySpec<Result = unknown> {
       readonly liveQueryTracker?: LiveQueryTracker;
       readonly resourceKey?: ReadonlyArray<unknown>;
     } = {},
-  ): DbQuerySpec<Next> {
-    return new DbQuerySpec<Next>(
+  ): DbQuerySpec<Next, NextEntity> {
+    return new DbQuerySpec<Next, NextEntity>(
       this.options as unknown as DbQueryOptions<Next>,
       { ...this.metadata, ...metadata },
       {
@@ -450,6 +502,40 @@ export class DbQuerySpec<Result = unknown> {
 
 const defaultQueryScope = {};
 
+function getAbortError(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException("Aborted", "AbortError");
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw getAbortError(signal);
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(getAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(getAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 function serializeView(view: DbView): unknown {
   return {
     entity: view.entity,
@@ -464,7 +550,7 @@ function serializeView(view: DbView): unknown {
 
 async function executeNative(buildQuery: NativeQueryFn): Promise<unknown> {
   const raw = (await queryOnce(buildQuery as never)) as unknown;
-  return stripVirtualProps(raw);
+  return stripVirtualPropsDeep(raw);
 }
 
 function readLiveCollection(
@@ -481,27 +567,7 @@ function readLiveCollection(
   } else {
     raw = collection.toArray;
   }
-  return stripVirtualProps(raw);
-}
-
-const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function stripVirtualProps(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(stripVirtualProps).filter((nested) => nested !== undefined);
-  }
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    const result: Record<string, unknown> = {};
-    for (const [key, nested] of entries) {
-      if (DANGEROUS_KEYS.has(key) || key.startsWith("$")) continue;
-      const stripped = stripVirtualProps(nested);
-      if (stripped !== undefined) result[key] = stripped;
-    }
-    if (entries.length > 0 && Object.keys(result).length === 0) return undefined;
-    return result;
-  }
-  return value;
+  return stripVirtualPropsDeep(raw);
 }
 
 /**

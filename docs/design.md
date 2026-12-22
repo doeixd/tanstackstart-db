@@ -9,8 +9,9 @@ that drive the API.
 
 **Application-level contracts on top of TanStack DB.** Define entities
 once, get typed query helpers, optimistic CRUD actions, view masking,
-route loader contracts, action aliases, hydration snapshots, and React
-component builders — all wired to the same TanStack DB engine.
+route loader contracts, action aliases, hydration snapshots, and
+framework-native UI bindings for **React** and **SolidJS 2.0** — all wired
+to the same TanStack DB engine over a single framework-neutral core.
 
 The package is the bridge between "TanStack DB's primitives" and "the
 contracts a TanStack Start app needs to be readable". It does not
@@ -78,10 +79,12 @@ considered "advanced" — they're first-class parts of the API:
 - **`db.collections`** — the typed adapter map. Read or write rows
   directly. The generated CRUD actions are convenience wrappers
   around this; the collections are the underlying engine.
-- **`useDb()`** / **`route.useDb()`** — return the `StartDb` so React
-  components can reach `q`, `a`, `pending`, `submissions`, `collections`.
-- **`useCollections()`** / **`route.useCollections()`** — return the
-  typed collections map for direct access.
+- **`useDb()`** / **`route.useDb()`** — return the `StartDb` so React and
+  SolidJS 2.0 components can reach `q`, `a`, `pending`, `submissions`,
+  `collections`.
+- **`useCollections()`** (React) / **`useDbCollections()`** (SolidJS 2.0) /
+  **`route.useCollections()`** — return the typed collections map for direct
+  access.
 - **`nativeCollection(key, engine)`** — wrap a pre-existing TanStack
   DB `Collection` (Electric, PowerSync, Query, custom sync engines).
   This is the documented way to integrate external engines.
@@ -157,9 +160,10 @@ it).
 
 The package does not invent a server-side rendering protocol. It
 returns a `{ data, snapshot }` payload from the route's loader and
-hands it to `@tanstack/react-router`'s existing loader contract. The
-client-side `hydrateDbRoutePayload(db, payload)` is a thin wrapper
-around `hydrateDb(db, snapshot)`.
+hands it to `@tanstack/react-router` or `@tanstack/solid-router`'s
+existing loader contract. The client-side `hydrateDbRoutePayload(db, payload)`
+is a thin wrapper around `hydrateDb(db, snapshot)`, and the shared route
+builder automatically performs idempotent client-side hydration on render.
 
 This means:
 
@@ -177,6 +181,16 @@ loader shape.
 
 ## Status
 
-The package is **pre-stable**. The API may change. The Devtools
-surface is deferred to v0.2. All other design decisions in this
-document are reflected in the current code.
+The package is **pre-stable** (`0.x`). The API may evolve before `1.0`.
+All design decisions in this document are reflected in the current code:
+
+- **Framework-neutral core with multi-framework adapters**: Core modules
+  and non-UI subpaths carry zero runtime framework imports, with
+  first-class integrations for both **React 18/19 (TanStack Start React)**
+  and **SolidJS 2.0 (TanStack Start Solid)** (see
+  [`docs/solid.md`](./solid.md)).
+- **Read-only Devtools**: Implemented as opt-in, push-driven entrypoints
+  at `@doeixd/tanstackstart-db/devtools`,
+  `@doeixd/tanstackstart-db/devtools/react`, and
+  `@doeixd/tanstackstart-db/devtools/solid` (see
+  [`docs/devtools.md`](./devtools.md)).

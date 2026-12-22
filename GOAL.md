@@ -3,22 +3,20 @@
 ## Package structure
 
 ```txt
-tanstackstart-db
-  core schema/view/action/query helpers
-
-tanstackstart-db/react
-  createDbFileRouteFactory
-  route hooks
-  component helpers
-
-tanstackstart-db/server
-  preload/dehydrate/hydrate helpers
-  server function helpers
-
-tanstackstart-db/testing
-  memory db
-  fixtures
-  render helpers
+@doeixd/tanstackstart-db                  # Framework-neutral core: schema, views, queries, actions, cache, hydration
+@doeixd/tanstackstart-db/schema           # Standard Schema v1 entity & relationship definitions
+@doeixd/tanstackstart-db/react            # React 18/19 hooks, DbProvider, component & TanStack React Router route builders
+@doeixd/tanstackstart-db/solid            # SolidJS 2.0 primitives, DbContext, component & TanStack Solid Router route builders
+@doeixd/tanstackstart-db/server           # Preload/dehydrate/hydrate + TanStack Start server-function helpers (React & Solid)
+@doeixd/tanstackstart-db/query-collection # TanStack Query collection adapter
+@doeixd/tanstackstart-db/local-storage-collection
+@doeixd/tanstackstart-db/sync-collection
+@doeixd/tanstackstart-db/pagination       # Framework-neutral cursor-based paginatedCollectionOptions
+@doeixd/tanstackstart-db/live-client      # Framework-neutral SSE LiveClient + liveCollectionOptions
+@doeixd/tanstackstart-db/live-server      # SSE LiveEventBus, HTTP handlers, auth & pub/sub adapters
+@doeixd/tanstackstart-db/testing          # Framework-neutral memory DB, fixtures, mocks, async utils
+@doeixd/tanstackstart-db/testing/react    # React SSR/component/route test render helpers
+@doeixd/tanstackstart-db/testing/solid    # SolidJS 2.0 SSR/component/route test render helpers
 ```
 
 ---
@@ -1581,6 +1579,100 @@ submission lookups should use `"likePost"` inside that route.
 9. Deferred data and infinite-query integration
 10. Testing helpers around the real adapters
 ```
+
+---
+
+# 18. v0.2+ Modernization: Multi-Framework (React + SolidJS 2.0) & TanStack DB 1.0
+
+As the package matures from its initial React-first `0.0.x` prototype into a production-ready
+library, the architecture expands to treat **React (TanStack Start React)** and **SolidJS 2.0
+(TanStack Start Solid)** as equal, first-class citizens over a strictly framework-neutral core.
+
+See [`ROADMAP.md`](./ROADMAP.md) for the detailed phased implementation checklist.
+
+## Strict Framework-Neutral Core Boundary
+
+The core package (`@doeixd/tanstackstart-db`) and all non-UI subpaths (`/schema`, `/server`,
+`/query-collection`, `/local-storage-collection`, `/sync-collection`, `/pagination`,
+`/live-client`, `/live-server`, `/testing`) must have **zero runtime dependency** on `react`,
+`react-dom`, `solid-js`, `@solidjs/web`, `@tanstack/react-router`, or `@tanstack/solid-router`.
+
+- Route loading orchestration (staged fragments, `.defer()`, `.preloadOnly()`, action alias
+  resolution, and hydration payload generation) lives in a shared framework-agnostic module
+  (`src/route-core.ts`) consumed by both `./react` and `./solid`.
+- `ActionTracker` exposes a lightweight subscription/event emitter so React (`useSyncExternalStore`)
+  and Solid 2.0 (`createSignal` / `createStore`) both get true reactive updates for `pending`,
+  `submissions`, and `status`.
+
+## SolidJS 2.0 & TanStack Start Solid (`@doeixd/tanstackstart-db/solid`)
+
+The Solid entrypoint targets **SolidJS 2.0** (`solid-js >= 2.0.1`, `@solidjs/web >= 2.0.1`) and
+**TanStack Solid Router / Start 2.0** (`@tanstack/solid-router >= 2.0.0-rc`,
+`@tanstack/solid-start >= 2.0.0-rc`), written idiomatically for Solid 2.0 rather than mirroring
+React hook patterns:
+
+```tsx
+import { Loading, Errored, For } from "solid-js";
+import {
+  DbContext,
+  createDbFileRouteFactory,
+  createDbLiveQuery,
+  createDbAsyncQuery,
+  createDbAction,
+  createListView,
+  createLiveCollection,
+} from "@doeixd/tanstackstart-db/solid";
+
+const createDbFileRoute = createDbFileRouteFactory({
+  db,
+  defaults: { hydrate: "route" },
+});
+
+export const Route = createDbFileRoute("/posts/$postId")
+  .views(({ params, q }) => ({
+    post: q.post.byId(params.postId).as(PostPageView).required(),
+    comments: q.comment.byPost(params.postId).as(CommentView).list(),
+  }))
+  .actions(({ a, data }) => ({
+    likePost: a.post.like.with({ postId: data.post.id }),
+  }))
+  .component((routeProps) => (
+    <Loading fallback={<PostPageSkeleton />}>
+      <PostPage
+        post={routeProps.post()}
+        comments={routeProps.comments()}
+        liking={routeProps.pending.action("likePost")}
+        onLike={() => routeProps.actions.likePost()}
+      />
+    </Loading>
+  ))
+  .build();
+```
+
+Key Solid 2.0 contracts:
+
+- **Context-as-provider**: `<DbContext value={db}>` (no `Context.Provider`).
+- **Reactive query specs**: `createDbLiveQuery(() => db.q.post.byId(params().postId))` accepts
+  either a static `DbQuerySpec` or an accessor `() => DbQuerySpec`, re-subscribing cleanly via
+  split-phase `createEffect(compute, apply)` when reactive inputs change.
+- **Native async graph**: `createDbAsyncQuery` integrates with Solid 2.0's `createMemo(async () => ...)`,
+  `<Loading>`, `<Errored>`, and `isPending` without legacy 1.x `createResource` / `Suspense`.
+- **Fine-grained lists**: `createListView` and `createLiveCollection` project collections through
+  Solid 2.0 `createStore` / `createProjection` so keyed `<For>` items keep identity across updates.
+- **No top-level reactive reads or owned-scope writes**: Component builders preserve accessor/getter
+  props and never destructure reactive objects in setup bodies.
+- **SSR & Hydration parity**: Owner graphs stay identical on server and client; `Route` compiles
+  to `@tanstack/solid-router`'s curried `createFileRoute(path)(options)` with automatic client
+  hydration when `hydrate: "route"`.
+
+## TanStack DB 1.0 Alignment
+
+- Upgrade to `@tanstack/db` `1.0.0-rc`+ (and `@tanstack/query-db-collection` `1.5.x` latest).
+- Replace removed `$synced` and private `_state.syncedData` access with public `$hasPendingWrites`
+  and adapter-level confirmed-state APIs.
+- Eliminate double Standard Schema validation so transforming (`Input !== Output`) and async
+  Standard Schemas work reliably across generated CRUD and direct collection mutations.
+- Preserve strict per-request SSR isolation (no module-level mutable route state singletons).
 
 [6]: https://tanstack.com/db/latest/docs/collections/query-collection "Query Collection | TanStack DB Docs"
 [7]: https://tanstack.com/db/latest/docs/reference/functions/createOptimisticAction "createOptimisticAction | TanStack DB Docs"

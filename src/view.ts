@@ -1,3 +1,5 @@
+import { DANGEROUS_KEYS, isPlainObject } from "./internal/sanitize.ts";
+import { dbViewSymbol } from "./internal/symbols.ts";
 import type {
   DbRelationship,
   DbSchema,
@@ -9,7 +11,7 @@ import type {
 /** Brand symbol for {@link DbView} values. Used by the runtime to detect
  * view instances and to keep `pickView` / `materializeView` honest about
  * nested projections. */
-export const dbViewSymbol = Symbol("tanstackstart-db.view");
+export { dbViewSymbol };
 
 type EntityRecord<Schema extends DbSchema, Name extends EntityName<Schema>> =
   EntityOutput<Schema["entities"][Name]> extends Record<string, unknown>
@@ -145,15 +147,24 @@ export function defineView<
   SelectionResult<EntityRecord<Schema, Name>, Selection, Schema["entities"][Name]["relationships"]>,
   Name
 > {
-  validateNestedViews(
-    schema.entities[entityName],
-    selection as Readonly<Record<string, true | DbView>>,
-  );
+  const definition = schema.entities[entityName];
+  if (!definition) {
+    throw new Error(`Entity "${String(entityName)}" is not defined in schema.`);
+  }
+  validateNestedViews(definition, selection as Readonly<Record<string, true | DbView>>);
   return {
     [dbViewSymbol]: true,
     entity: entityName,
     selection: selection as Readonly<Record<string, true | DbView>>,
   };
+}
+
+function isDbView(value: unknown): value is DbView {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { readonly [dbViewSymbol]?: true })[dbViewSymbol] === true
+  );
 }
 
 function validateNestedViews(
@@ -162,6 +173,9 @@ function validateNestedViews(
 ): void {
   for (const [name, nested] of Object.entries(selection)) {
     if (nested === true) continue;
+    if (!isDbView(nested)) {
+      throw new Error(`View selection "${name}" must be \`true\` or a DbView.`);
+    }
     const relationship = definition.relationships[name];
     if (!relationship) {
       throw new Error(`View relationship "${name}" is not defined.`);
@@ -220,6 +234,12 @@ export function pickView<View extends DbView>(
   view: View,
   value: InferViewEntity<View>,
 ): InferView<View> {
+  if (value == null) return value as unknown as InferView<View>;
+  if (Array.isArray(value)) {
+    return value.map((item) =>
+      item == null ? item : pickView(view, item as InferViewEntity<View>),
+    ) as unknown as InferView<View>;
+  }
   const source = value as Record<string, unknown>;
   const selection = view.selection;
   let hasNested = false;
@@ -232,12 +252,14 @@ export function pickView<View extends DbView>(
   if (!hasNested) {
     const result: Record<string, unknown> = {};
     for (const key of Object.keys(selection)) {
+      if (DANGEROUS_KEYS.has(key)) continue;
       result[key] = source[key];
     }
     return result as InferView<View>;
   }
   const result: Record<string, unknown> = {};
   for (const key of Object.keys(selection)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
     const selected = source[key];
     const nestedView = selection[key];
     if (nestedView === true) {
@@ -246,7 +268,9 @@ export function pickView<View extends DbView>(
       result[key] = selected;
     } else if (Array.isArray(selected)) {
       result[key] = selected.map((item) =>
-        pickView(nestedView as DbView, item as InferViewEntity<typeof nestedView>),
+        item == null
+          ? item
+          : pickView(nestedView as DbView, item as InferViewEntity<typeof nestedView>),
       );
     } else {
       result[key] = pickView(nestedView as DbView, selected as InferViewEntity<typeof nestedView>);
@@ -294,11 +318,45 @@ export function satisfiesView<View extends DbView>(
   view: View,
   value: unknown,
 ): value is InferView<View> {
-  if (typeof value !== "object" || value === null) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
+  const record = value as Record<string, unknown>;
+  for (const [key, nested] of Object.entries(view.selection)) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) return false;
+    if (nested === true) continue;
+    const fieldVal = record[key];
+    if (fieldVal == null) continue;
+    if (Array.isArray(fieldVal)) {
+      if (!fieldVal.every((item) => satisfiesView(nested, item))) return false;
+    } else if (!satisfiesView(nested, fieldVal)) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  return Object.keys(view.selection).every((key) => key in value);
+function deepCloneAndFreeze<T>(value: T, seen = new WeakMap<object, unknown>()): T {
+  if (value === null || typeof value !== "object") return value;
+  if (seen.has(value as object)) return seen.get(value as object) as T;
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (const item of value) {
+      copy.push(deepCloneAndFreeze(item, seen));
+    }
+    return Object.freeze(copy) as unknown as T;
+  }
+  if (!isPlainObject(value)) {
+    return value;
+  }
+  const copy: Record<string, unknown> = {};
+  seen.set(value, copy);
+  for (const [key, nested] of Object.entries(value)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    copy[key] = deepCloneAndFreeze(nested, seen);
+  }
+  return Object.freeze(copy) as T;
 }
 
 /**
@@ -308,9 +366,9 @@ export function satisfiesView<View extends DbView>(
  * without risking accidental mutation.
  *
  * The static type is unchanged from {@link pickView}: the projection is
- * already `Readonly<...>` at the type level. `freezeView` adds a
- * runtime `Object.freeze` to the top level and to every nested
- * relationship projection. The original `value` is not mutated.
+ * already `Readonly<...>` at the type level. `freezeView` clones plain
+ * objects/arrays and applies `Object.freeze` recursively so the
+ * original `value` is never mutated or frozen in place.
  *
  * @typeParam View - the view being applied; the `Entity` generic
  *   infers the row shape and the `Result` generic carries through.
@@ -331,17 +389,7 @@ export function freezeView<View extends DbView>(
   value: InferViewEntity<View>,
 ): InferView<View> {
   const projected = pickView(view, value);
-  deepFreeze(projected as Record<string, unknown>);
-  return projected;
-}
-
-function deepFreeze(value: unknown): void {
-  if (value === null || typeof value !== "object") return;
-  if (Object.isFrozen(value)) return;
-  Object.freeze(value);
-  for (const nested of Object.values(value as Record<string, unknown>)) {
-    deepFreeze(nested);
-  }
+  return deepCloneAndFreeze(projected);
 }
 
 /**

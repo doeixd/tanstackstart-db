@@ -1,8 +1,5 @@
-import type { Collection, CollectionConfig, UtilsRecord } from "@tanstack/db";
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import type { CollectionConfig, UtilsRecord } from "@tanstack/db";
 import type { StandardSchemaV1 } from "./schema.ts";
-import type { DbView, InferView } from "./index.ts";
-import { pickView } from "./view.ts";
 
 /**
  * Parameters passed to the `fetchPage` callback. The runtime fills in the
@@ -185,7 +182,7 @@ export interface PaginationUtils<TItem extends object> extends UtilsRecord {
 }
 
 type SyncCollection<TItem extends object, TKey extends string | number> = {
-  readonly toArray: () => Array<TItem>;
+  readonly toArray: ReadonlyArray<TItem>;
   readonly size: number;
   readonly has: (key: TKey) => boolean;
   readonly get: (key: TKey) => TItem | undefined;
@@ -222,7 +219,9 @@ type SyncPrimitives<TItem extends object, TKey extends string | number> = {
  */
 export function paginatedCollectionOptions<TItem extends object>(
   config: PaginatedCollectionConfig<TItem>,
-): CollectionConfig<TItem> & { utils: PaginationUtils<TItem> } {
+): CollectionConfig<TItem, string | number, never, PaginationUtils<TItem>> & {
+  utils: PaginationUtils<TItem>;
+} {
   if (!Number.isInteger(config.pageSize) || config.pageSize <= 0) {
     throw new Error(
       `paginatedCollectionOptions: pageSize must be a positive integer, got ${config.pageSize} (${typeof config.pageSize})`,
@@ -246,15 +245,33 @@ export function paginatedCollectionOptions<TItem extends object>(
   let isLoadingPrevious = false;
   let error: unknown;
   let totalCount: number | undefined;
-  let collectionRef: SyncCollection<TItem, string | number> | undefined;
+  let cachedCollectionView: PaginatedCollectionRef<TItem> | undefined;
   let syncPrimitives: SyncPrimitives<TItem, string | number> | undefined;
   let isDisposed = false;
   let refetchInProgress = false;
 
   const subscribers = new Set<() => void>();
   const loadedKeys = new Set<string | number>();
+  const activeControllers = new Set<AbortController>();
   let loadGeneration = 0;
   let cachedState: PaginationState | undefined;
+
+  const abortAllInFlight = (): void => {
+    for (const ac of activeControllers) {
+      ac.abort();
+    }
+    activeControllers.clear();
+  };
+
+  const trackFetch = async (params: FetchPageParams): Promise<FetchPageResult<TItem>> => {
+    const ac = new AbortController();
+    activeControllers.add(ac);
+    try {
+      return await config.fetchPage({ ...params, signal: ac.signal });
+    } finally {
+      activeControllers.delete(ac);
+    }
+  };
 
   const notify = (): void => {
     if (isDisposed) return;
@@ -371,8 +388,7 @@ export function paginatedCollectionOptions<TItem extends object>(
     params: FetchPageParams,
     generation: number,
   ): Promise<PaginationLoadResult> => {
-    const ac = new AbortController();
-    const result = await config.fetchPage({ ...params, signal: ac.signal });
+    const result = await trackFetch(params);
     if (isDisposed) return SUPERSEDED;
     if (generation !== loadGeneration) {
       // A newer refetch/load superseded this one; drop the result.
@@ -381,7 +397,7 @@ export function paginatedCollectionOptions<TItem extends object>(
     return consumePage(result.items, params, result);
   };
 
-  const sync = async (params: {
+  const sync = (params: {
     readonly collection: SyncCollection<TItem, string | number>;
     readonly begin: () => void;
     readonly write: (message: SyncWriteMessage<TItem, string | number>) => void;
@@ -389,46 +405,63 @@ export function paginatedCollectionOptions<TItem extends object>(
     readonly markReady: () => void;
   }) => {
     const { begin, write, commit, markReady, collection } = params;
-    collectionRef = collection;
+    cachedCollectionView = {
+      toArray: () => collection.toArray,
+      get size() {
+        return collection.size;
+      },
+      has: (key) => collection.has(key),
+      get: (key) => collection.get(key),
+      subscribeChanges: (callback) => collection.subscribeChanges(callback),
+    };
     syncPrimitives = { begin, write, commit, markReady };
 
-    try {
-      const result = await config.fetchPage({
-        limit: config.pageSize,
-        isInitial: true,
-      });
+    const initialGeneration = loadGeneration;
+    void (async () => {
+      try {
+        const result = await trackFetch({
+          limit: config.pageSize,
+          isInitial: true,
+        });
 
-      if (isDisposed) return;
+        if (isDisposed || initialGeneration !== loadGeneration) return;
 
-      const r = consumePage(result.items, { limit: config.pageSize, isInitial: true }, result);
+        const r = consumePage(result.items, { limit: config.pageSize, isInitial: true }, result);
 
-      // For the initial fetch, infer hasNextPage from page fullness ONLY
-      // if the page actually contained new items. An empty initial fetch
-      // has no more pages.
-      if (result.hasNextPage !== undefined) {
-        hasNextPage = result.hasNextPage;
-      } else if (r === EXHAUSTED) {
-        hasNextPage = false;
-      } else {
-        hasNextPage = loadedKeys.size >= config.pageSize;
-      }
-      if (supportsBackward) {
-        if (result.hasPreviousPage !== undefined) {
-          hasPreviousPage = result.hasPreviousPage;
+        // For the initial fetch, infer hasNextPage from page fullness ONLY
+        // if the page actually contained new items. An empty initial fetch
+        // has no more pages.
+        if (result.hasNextPage !== undefined) {
+          hasNextPage = result.hasNextPage;
+        } else if (r === EXHAUSTED) {
+          hasNextPage = false;
         } else {
-          // The first page can never have a previous page unless the
-          // server explicitly says so. Do not infer it.
-          hasPreviousPage = false;
+          hasNextPage = loadedKeys.size >= config.pageSize;
+        }
+        if (supportsBackward) {
+          if (result.hasPreviousPage !== undefined) {
+            hasPreviousPage = result.hasPreviousPage;
+          } else {
+            // The first page can never have a previous page unless the
+            // server explicitly says so. Do not infer it.
+            hasPreviousPage = false;
+          }
+        }
+
+        markReady();
+        notify();
+      } catch (err) {
+        if (!isDisposed) {
+          error = err;
+          markReady();
+          notify();
         }
       }
+    })();
 
-      markReady();
-      notify();
-    } catch (err) {
-      error = err;
-      markReady();
-      notify();
-    }
+    return () => {
+      dispose();
+    };
   };
 
   const loadNextPage = async (): Promise<PaginationLoadResult> => {
@@ -496,30 +529,28 @@ export function paginatedCollectionOptions<TItem extends object>(
     if (!syncPrimitives) return SUPERSEDED;
 
     refetchInProgress = true;
+    // Supersede and cancel any in-flight page requests before fetching fresh page 1.
     const myGeneration = ++loadGeneration;
-
-    // Delete all existing items via sync primitives
-    applyDeletes(loadedKeys);
-    loadedKeys.clear();
-
-    // Reset cursors
-    nextCursor = undefined;
-    previousCursor = undefined;
-    hasNextPage = true;
-    hasPreviousPage = supportsBackward;
-    totalCount = undefined;
+    abortAllInFlight();
     error = undefined;
-
     isLoadingNext = true;
     notify();
 
     try {
-      const result = await config.fetchPage({
+      const result = await trackFetch({
         limit: config.pageSize,
         isInitial: true,
       });
 
       if (isDisposed || myGeneration !== loadGeneration) return SUPERSEDED;
+
+      // Replace previously loaded rows only after the new first page succeeds,
+      // so a failed refetch does not wipe the user's current list.
+      applyDeletes(loadedKeys);
+      loadedKeys.clear();
+      nextCursor = undefined;
+      previousCursor = undefined;
+      totalCount = undefined;
 
       const r = consumePage(result.items, { limit: config.pageSize, isInitial: true }, result);
 
@@ -571,23 +602,15 @@ export function paginatedCollectionOptions<TItem extends object>(
     return cachedState;
   };
 
-  const getCollection = (): PaginatedCollectionRef<TItem> | undefined => {
-    if (!collectionRef) return undefined;
-    return {
-      toArray: collectionRef.toArray,
-      size: collectionRef.size,
-      has: collectionRef.has,
-      get: collectionRef.get,
-      subscribeChanges: collectionRef.subscribeChanges,
-    };
-  };
+  const getCollection = (): PaginatedCollectionRef<TItem> | undefined => cachedCollectionView;
 
   const dispose = (): void => {
     if (isDisposed) return;
     isDisposed = true;
+    abortAllInFlight();
     subscribers.clear();
     cachedState = undefined;
-    collectionRef = undefined;
+    cachedCollectionView = undefined;
     syncPrimitives = undefined;
     loadedKeys.clear();
     refetchInProgress = false;
@@ -613,116 +636,9 @@ export function paginatedCollectionOptions<TItem extends object>(
   };
 }
 
-/**
- * Options for {@link useListView}.
- *
- * @typeParam TItem - the item type in the collection.
- * @typeParam View - the view type to project items through.
- */
-export interface UseListViewOptions<TItem extends object, View extends DbView> {
-  /** The paginated collection instance. */
-  readonly collection: Collection<TItem, string | number> & {
-    readonly utils: PaginationUtils<TItem>;
-  };
-  /**
-   * The view to project items through. **Must be a stable reference**:
-   * passing a fresh object literal on every render will invalidate the
-   * memo on every render. The generated `db.view(...)` helpers always
-   * return the same reference, so prefer those.
-   */
-  readonly view: View;
-}
-
-/**
- * State returned by {@link useListView}.
- */
-export interface ListViewState {
-  readonly hasNextPage: boolean;
-  readonly hasPreviousPage: boolean;
-  readonly isLoadingNext: boolean;
-  readonly isLoadingPrevious: boolean;
-  readonly error?: unknown;
-  readonly totalCount?: number;
-  readonly loadedCount: number;
-}
-
-/**
- * React hook for paginated list views with cursor-based pagination.
- *
- * Returns a tuple of `[items, loadNext, loadPrevious, state]`.
- */
-export function useListView<TItem extends object, View extends DbView>(
-  options: UseListViewOptions<TItem, View>,
-): [
-  items: ReadonlyArray<InferView<View>>,
-  loadNext: (() => Promise<PaginationLoadResult>) | undefined,
-  loadPrevious: (() => Promise<PaginationLoadResult>) | undefined,
-  state: ListViewState,
-] {
-  const { collection, view } = options;
-
-  const paginationState = useSyncExternalStore(
-    collection.utils.subscribe,
-    collection.utils.getState,
-    collection.utils.getState,
-  );
-
-  // Track the collection's identity to re-bind subscriptions when it changes.
-  const versionRef = useMemo(() => ({ current: 0 }), [collection]);
-
-  useSyncExternalStore(
-    (callback) => {
-      const ref = collection.utils.getCollection();
-      if (!ref) return () => {};
-      const subscription = ref.subscribeChanges(() => {
-        versionRef.current += 1;
-        callback();
-      });
-      return () => subscription.unsubscribe();
-    },
-    () => versionRef.current,
-    () => versionRef.current,
-  );
-
-  const ref = collection.utils.getCollection();
-  const rawItems = useMemo<ReadonlyArray<TItem>>(
-    () => (ref ? ref.toArray() : []),
-    // ref / versionRef.current changes when the collection changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [ref, versionRef.current],
-  );
-
-  const items = useMemo<ReadonlyArray<InferView<View>>>(() => {
-    if (rawItems.length === 0) return [];
-    return rawItems.map((item) => pickView(view, item as never));
-  }, [rawItems, view]);
-
-  const loadNext = useMemo<(() => Promise<PaginationLoadResult>) | undefined>(() => {
-    if (!paginationState.hasNextPage) return undefined;
-    if (paginationState.isLoadingNext) return undefined;
-    return collection.utils.loadNextPage;
-  }, [paginationState.hasNextPage, paginationState.isLoadingNext, collection.utils.loadNextPage]);
-
-  const loadPrevious = useMemo<(() => Promise<PaginationLoadResult>) | undefined>(() => {
-    if (!collection.utils.loadPreviousPage) return undefined;
-    if (!paginationState.hasPreviousPage) return undefined;
-    if (paginationState.isLoadingPrevious) return undefined;
-    return collection.utils.loadPreviousPage;
-  }, [
-    paginationState.hasPreviousPage,
-    paginationState.isLoadingPrevious,
-    collection.utils.loadPreviousPage,
-  ]);
-
-  return [items, loadNext, loadPrevious, paginationState];
-}
-
-/**
- * Imperative refetch function. Calls `collection.utils.refetchFirstPage()`.
- * Useful for refresh buttons.
- */
-export function useRefetchPaginated<TItem extends object>(
-  collection: Collection<TItem, string | number> & { readonly utils: PaginationUtils<TItem> },
-): () => Promise<PaginationLoadResult> {
-  return useCallback(() => collection.utils.refetchFirstPage(), [collection]);
+/** Structural collection shape accepted by framework paginated list hooks and primitives. */
+export interface PaginatedCollectionLike<TItem extends object> {
+  readonly toArray: ReadonlyArray<TItem>;
+  readonly subscribeChanges: (callback: () => void) => { unsubscribe: () => void };
+  readonly utils: PaginationUtils<TItem>;
 }

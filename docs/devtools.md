@@ -1,111 +1,226 @@
 # Devtools
 
-> **Status: deferred to v0.2.**
->
-> The review that motivated this document identified a Devtools story as a
-> worthwhile addition. The package's current focus is the runtime contract
-> and the React integration; a first-class Devtools surface is intentionally
-> out of scope for the pre-stable API.
+`@doeixd/tanstackstart-db` ships an opt-in, **read-only**, push-driven Devtools
+surface split across three entrypoints:
 
-This document is a **placeholder**. It captures the design intent, the
-boundary with the runtime, and the open questions so the v0.2 work has a
-starting point. The first usable Devtools surface will be specified in
-detail in a follow-up.
+- **`@doeixd/tanstackstart-db/devtools`** — framework-neutral inspection API
+  (`inspectDb`, `subscribeDbDevtools`, `createDbDevtoolsController`).
+- **`@doeixd/tanstackstart-db/devtools/react`** — collapsible `<DbDevtools />`
+  panel for React 18 / 19 apps.
+- **`@doeixd/tanstackstart-db/devtools/solid`** — collapsible `<DbDevtools />`
+  panel for SolidJS 2.0 apps.
 
----
-
-## 1. Why a separate document
-
-The package exposes a runtime, a React entrypoint, and a route builder.
-A Devtools surface is **observability** — a way to inspect live
-collections, query subscriptions, action submissions, and pending state
-during development. It is intentionally decoupled from the runtime so
-that:
-
-- Production builds can drop the Devtools module entirely.
-- The runtime's hot paths do not need to pay for telemetry it does not
-  emit.
-- The Devtools UI can evolve independently of the runtime contract.
-
-The runtime provides **hooks** for the Devtools module to attach. The
-Devtools module is an opt-in consumer; it is not bundled into the main
-entrypoint.
+Because Devtools is decoupled from the main runtime entrypoint, production
+builds that do not import `./devtools*` incur **zero bundle or runtime
+overhead**, and the inspection surface never mutates collections or actions.
 
 ---
 
-## 2. Surface area (planned)
+## 1. Framework-neutral telemetry (`@doeixd/tanstackstart-db/devtools`)
 
-The intended v0.2 surface is:
+### `inspectDb(db, options?)`
 
-- **Live collections** — list of registered collections, their schema,
-  their current size, and the count of active subscriptions.
-- **Query subscriptions** — list of `resourceKey` values with active
-  subscriptions, their `DbQuerySpec` definitions, and the React
-  components that mounted them.
-- **Action submissions** — recent submissions, their input, status,
-  result, and the canonical action name.
-- **Pending state** — `pending.any()`, `pending.action(...)`,
-  `pending.query(...)`, `pending.field(...)` results, with the
-  per-spec loading predicates.
-- **Route state** — for each registered route, the resolved data, the
-  pending / submissions registries, and the route's hydration status.
+Capture a point-in-time read-only `DbDevtoolsSnapshot` of a `StartDb` without
+mutating `db` or any collection:
 
-The shape is **read-only**. Devtools is an inspection surface, not a
-control surface. Mutation goes through the normal action / query APIs.
+```ts
+import { inspectDb } from "@doeixd/tanstackstart-db/devtools";
+
+const snapshot = inspectDb(db, {
+  includeRows: true,
+  maxRowsPerCollection: 25,
+  maxSubmissions: 50,
+});
+
+console.log(snapshot.pendingCount, snapshot.activeLiveQueries);
+console.log(snapshot.collections);
+console.log(snapshot.submissions);
+console.log(snapshot.schema);
+```
+
+Options (`InspectDbOptions`):
+
+| Option                 | Default | Description                                                              |
+| ---------------------- | ------- | ------------------------------------------------------------------------ |
+| `includeRows`          | `false` | When `true`, copies up to `maxRowsPerCollection` rows per collection.    |
+| `maxRowsPerCollection` | `50`    | Cap on rows returned per collection (`DEFAULT_MAX_ROWS_PER_COLLECTION`). |
+| `maxSubmissions`       | `50`    | Cap on recent submissions returned (`DEFAULT_MAX_SUBMISSIONS`).          |
+
+### `subscribeDbDevtools(db, listener, options?)`
+
+Push-subscribe to state changes on `db` without polling. Attaches listeners to
+`db.subscribe(...)` (pending actions, submission transitions, active live
+queries) and every collection's `subscribeChanges(...)` hook (or its underlying
+TanStack DB `engine`), invoking `listener(snapshot)` whenever state changes:
+
+```ts
+import { subscribeDbDevtools } from "@doeixd/tanstackstart-db/devtools";
+
+const unsubscribe = subscribeDbDevtools(
+  db,
+  (snapshot) => {
+    console.log("updated snapshot:", snapshot.timestamp, snapshot.pendingCount);
+  },
+  { includeRows: false },
+);
+
+// Idempotent teardown of every underlying listener
+unsubscribe();
+```
+
+### `createDbDevtoolsController(db, options?)`
+
+Create a reusable controller that caches the latest `DbDevtoolsSnapshot`,
+lazily attaches a single shared DB subscription only while listeners are
+present, detaches automatically when the last listener unsubscribes, and
+supports manual `refresh()` and explicit disposal:
+
+```ts
+import { createDbDevtoolsController } from "@doeixd/tanstackstart-db/devtools";
+
+const controller = createDbDevtoolsController(db, { includeRows: true });
+
+const current = controller.getSnapshot();
+const stop = controller.subscribe((next) => {
+  renderCustomInspector(next);
+});
+
+// Force a fresh capture on demand
+controller.refresh();
+
+stop();
+controller.dispose(); // or use `using controller = createDbDevtoolsController(db)`
+```
+
+Controller interface (`DbDevtoolsController`):
+
+- `getSnapshot(): DbDevtoolsSnapshot`
+- `subscribe(listener: (snapshot: DbDevtoolsSnapshot) => void): () => void`
+- `refresh(): DbDevtoolsSnapshot`
+- `dispose(): void`
+- `[Symbol.dispose](): void`
+
+### Snapshot types
+
+```ts
+export interface DbDevtoolsSnapshot {
+  readonly timestamp: number;
+  readonly pendingCount: number;
+  readonly hasPending: boolean;
+  readonly activeLiveQueries: number;
+  readonly collections: ReadonlyArray<DbDevtoolsCollectionSummary>;
+  readonly submissions: ReadonlyArray<DbDevtoolsSubmissionSummary>;
+  readonly schema: ReadonlyArray<DbDevtoolsEntitySchemaSummary>;
+}
+
+export interface DbDevtoolsCollectionSummary {
+  readonly name: string;
+  readonly key: string;
+  readonly rowCount: number;
+  readonly confirmedCount: number;
+  readonly status: DbCollectionStatus;
+  readonly rows: ReadonlyArray<Record<string, unknown>>;
+}
+
+export interface DbDevtoolsSubmissionSummary {
+  readonly actionName: string;
+  readonly status: "pending" | "persisting" | "completed" | "failed";
+  readonly input: unknown;
+  readonly startedAt: number;
+  readonly completedAt?: number;
+  readonly error?: unknown;
+  readonly pending: boolean;
+}
+
+export interface DbDevtoolsRelationshipSummary {
+  readonly name: string;
+  readonly type: string;
+  readonly target: string;
+  readonly local: string;
+  readonly foreign: string;
+}
+
+export interface DbDevtoolsEntitySchemaSummary {
+  readonly name: string;
+  readonly key: string;
+  readonly indexes: ReadonlyArray<string>;
+  readonly relationships: ReadonlyArray<DbDevtoolsRelationshipSummary>;
+}
+```
 
 ---
 
-## 3. Integration with the React entrypoint
+## 2. React panel (`@doeixd/tanstackstart-db/devtools/react`)
 
-The most natural integration is a `<DbDevtools />` component that mounts
-a small floating panel. The component would:
+`@doeixd/tanstackstart-db/devtools/react` exports `<DbDevtools />` (plus
+re-exports of `inspectDb`, `subscribeDbDevtools`, `createDbDevtoolsController`,
+and all snapshot types).
 
-1. Receive a `db` (or read it from `useDb()`).
-2. Subscribe to the action tracker and the live-query tracker.
-3. Render the panels described in §2.
-4. Poll / subscribe at a low rate to keep the UI responsive without
-   spamming the runtime.
+It reads `db` from `props.db` or the nearest `<DbProvider>` via `useDb(props.db)`
+and subscribes with React's `useSyncExternalStore` backed by
+`createDbDevtoolsController` (zero polling):
 
-The polling rate, panel layout, and keyboard shortcuts are all open
-questions for v0.2.
+```tsx
+import { DbProvider } from "@doeixd/tanstackstart-db/react";
+import { DbDevtools } from "@doeixd/tanstackstart-db/devtools/react";
+import { db } from "./db";
+
+export function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <DbProvider db={db}>
+      {children}
+      {import.meta.env.DEV && <DbDevtools position="bottom-right" includeRows />}
+    </DbProvider>
+  );
+}
+```
+
+### Props (`DbDevtoolsProps`)
+
+| Prop                   | Type                                          | Default              | Description                                                       |
+| ---------------------- | --------------------------------------------- | -------------------- | ----------------------------------------------------------------- |
+| `db`                   | `AnyStartDb`                                  | Nearest `DbProvider` | Explicit DB instance to inspect (optional inside `<DbProvider>`). |
+| `initialOpen`          | `boolean`                                     | `false`              | Whether the inspector panel starts expanded.                      |
+| `includeRows`          | `boolean`                                     | `false`              | Show serialized row previews under each collection entry.         |
+| `maxRowsPerCollection` | `number`                                      | `50`                 | Maximum rows included per collection when `includeRows` is true.  |
+| `position`             | `"bottom-right" \| "bottom-left" \| "inline"` | `"bottom-right"`     | Fixed floating corner or inline layout.                           |
+| `title`                | `string`                                      | `"StartDB Devtools"` | Header and toggle button label.                                   |
+
+The panel includes filter tabs (**All**, **Collections**, **Submissions**,
+**Schema**), live query and pending action counters, confirmed vs. total row
+counts, collection status flags (`loading`, `refetching`, `stale`, `error`),
+and an on-demand **Refresh** button.
 
 ---
 
-## 4. Open questions
+## 3. SolidJS 2.0 panel (`@doeixd/tanstackstart-db/devtools/solid`)
 
-- **Server-side rendering.** A Devtools surface is browser-only. The
-  server entrypoint should not include it.
-- **Time-travel debugging.** Optimistic overlays are kept in the cache
-  and the native transaction. Time-travel would replay the cache's
-  recorded undo operations; this is technically possible but couples
-  the Devtools surface to internal cache state.
-- **Persistence debugging.** The Query Collection, `localStorage`, and
-  generic sync helpers all have their own dehydrate / hydrate hooks.
-  Devtools could show the most-recent snapshot, the last write, and
-  the last refetch; this would be a separate panel from the live
-  subscription panel.
-- **Schema introspection.** Devtools could surface the schema as a
-  graph: entities, indexes, relationships. The schema is already
-  inspectable through `schema.entities`, but a rendered graph is a
-  v0.2 concern.
+`@doeixd/tanstackstart-db/devtools/solid` exports the SolidJS 2.0
+`<DbDevtools />` component with the exact same `DbDevtoolsProps` API (and
+re-exports the core inspection utilities and types).
 
----
+Under the hood, it uses SolidJS 2.0 split-phase `createEffect` backed by
+`subscribeDbDevtools` (push-driven, zero polling, zero dev diagnostics) and
+returns `null` during SSR while keeping SSR and client owner graphs identical:
 
-## 5. Status and timeline
+```tsx
+import { DbProvider } from "@doeixd/tanstackstart-db/solid";
+import { DbDevtools } from "@doeixd/tanstackstart-db/devtools/solid";
+import { db } from "./db";
 
-The review pass that motivated this document is otherwise complete:
+export function RootLayout(props: { children?: unknown }) {
+  return (
+    <DbProvider db={db}>
+      {props.children}
+      {import.meta.env.DEV && <DbDevtools position="bottom-right" includeRows />}
+    </DbProvider>
+  );
+}
+```
 
-- Infinite query runtime, view/error APIs, and alias-introspection are
-  done in v0.1.
-- Detailed docs for views, relationships, pagination, authorization,
-  optimistic / conflict / offline, action aliases, and query keys are
-  done in v0.1.
+You can also pass `db` explicitly without a provider (for example in an inline
+debug page):
 
-Devtools is the only review item deferred. It will be specified in
-detail in the v0.2 design pass.
-
-If you need Devtools-style observability before v0.2, the runtime
-hooks are already in place: `db.pending`, `db.submissions`, the
-`ActionTracker.liveQueries` registry, and the `resourceKey` on every
-`DbQuerySpec` are all directly inspectable. A small custom panel that
-reads these is straightforward to build without a dedicated module.
+```tsx
+<DbDevtools db={db} position="inline" initialOpen includeRows maxRowsPerCollection={20} />
+```

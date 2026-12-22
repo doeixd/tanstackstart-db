@@ -1,4 +1,13 @@
 /**
+ * Flatten an intersection or mapped object type into a single readable
+ * object literal in IDE hover tooltips without changing its structural shape.
+ */
+export type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+type NormalizeObject<T> =
+  T extends Record<string, unknown> ? T : T extends object ? { [K in keyof T]: T[K] } : T;
+
+/**
  * The Standard Schema v1 contract. `Input` and `Output` are declared through
  * the phantom `types` field; the runtime `validate` function is the source of
  * truth for parsing and validation.
@@ -115,9 +124,10 @@ export interface EntityDefinition<
   Schema extends StandardSchemaV1 = StandardSchemaV1,
   Indexes extends ReadonlyArray<string> = ReadonlyArray<string>,
   Relationships extends Record<string, DbRelationship> = Record<string, DbRelationship>,
+  Key extends string = string,
 > {
   readonly schema: Schema;
-  readonly key: string;
+  readonly key: Key;
   readonly indexes: Indexes;
   readonly relationships: Relationships;
 }
@@ -178,7 +188,9 @@ export interface DbSchema<
  * the schema does not declare a phantom `Input`.
  */
 export type EntityInput<Entity extends EntityDefinition> =
-  Entity["schema"]["~standard"]["types"] extends { readonly input: infer Input } ? Input : unknown;
+  NonNullable<Entity["schema"]["~standard"]["types"]> extends { readonly input: infer Input }
+    ? NormalizeObject<Input>
+    : unknown;
 
 /**
  * The `Output` phantom type of an entity's Standard Schema, or `unknown` if
@@ -187,20 +199,17 @@ export type EntityInput<Entity extends EntityDefinition> =
  * actions accept.
  */
 export type EntityOutput<Entity extends EntityDefinition> =
-  Entity["schema"]["~standard"]["types"] extends {
+  NonNullable<Entity["schema"]["~standard"]["types"]> extends {
     readonly output: infer Output;
   }
-    ? Output
+    ? NormalizeObject<Output>
     : unknown;
 
 /** The literal union of entity names in a schema. */
 export type EntityName<Schema extends DbSchema> = Extract<keyof Schema["entities"], string>;
 
-/** The literal key field name of an entity, inferred from its `Output` shape. */
-export type EntityKey<Entity extends EntityDefinition> =
-  EntityOutput<Entity> extends Record<string, unknown>
-    ? Extract<keyof EntityOutput<Entity>, string>
-    : string;
+/** The literal key field name of an entity, inferred from its `key` option. */
+export type EntityKey<Entity extends EntityDefinition> = Entity["key"];
 
 /** Alias of {@link EntityOutput}. Use this for "what does a row of this
  * entity look like?" questions. */
@@ -217,16 +226,15 @@ const relationshipHelpers: RelationshipHelpers = {
   many: (entity, options) => ({ kind: "many", entity, ...options }),
 };
 
-type SchemaOutput<Schema extends StandardSchemaV1> = Schema["~standard"]["types"] extends {
-  readonly output: infer Output;
-}
-  ? Output
-  : unknown;
+type SchemaOutput<Schema extends StandardSchemaV1> =
+  NonNullable<Schema["~standard"]["types"]> extends {
+    readonly output: infer Output;
+  }
+    ? Output
+    : unknown;
 
 type SchemaField<Schema extends StandardSchemaV1> =
-  SchemaOutput<Schema> extends Record<string, unknown>
-    ? Extract<keyof SchemaOutput<Schema>, string>
-    : string;
+  SchemaOutput<Schema> extends object ? Extract<keyof SchemaOutput<Schema>, string> : string;
 
 /**
  * Declare a schema-typed entity. The `schema` argument is a Standard Schema
@@ -272,16 +280,17 @@ type SchemaField<Schema extends StandardSchemaV1> =
  */
 export function entity<
   const Schema extends StandardSchemaV1,
+  const Key extends SchemaField<Schema> = SchemaField<Schema>,
   const Indexes extends ReadonlyArray<SchemaField<Schema>> = [],
   const Relationships extends Record<string, DbRelationship> = Record<never, never>,
 >(
   schema: Schema,
   options: Omit<EntityOptions, "key" | "indexes" | "relationships"> & {
-    readonly key: SchemaField<Schema>;
+    readonly key: Key;
     readonly indexes?: Indexes;
     readonly relationships?: (helpers: RelationshipHelpers<SchemaField<Schema>>) => Relationships;
   },
-): EntityDefinition<Schema, Indexes, Relationships> {
+): EntityDefinition<Schema, Indexes, Relationships, Key> {
   return {
     schema,
     key: options.key,
@@ -296,16 +305,17 @@ export function entity<
  */
 export function defineEntity<
   const Schema extends StandardSchemaV1,
+  const Key extends SchemaField<Schema> = SchemaField<Schema>,
   const Indexes extends ReadonlyArray<SchemaField<Schema>> = [],
   const Relationships extends Record<string, DbRelationship> = Record<never, never>,
 >(
   options: Omit<EntityOptions, "key" | "indexes" | "relationships"> & {
     readonly schema: Schema;
-    readonly key: SchemaField<Schema>;
+    readonly key: Key;
     readonly indexes?: Indexes;
     readonly relationships?: (helpers: RelationshipHelpers<SchemaField<Schema>>) => Relationships;
   },
-): EntityDefinition<Schema, Indexes, Relationships> {
+): EntityDefinition<Schema, Indexes, Relationships, Key> {
   const { schema, ...entityOptions } = options;
   return entity(schema, entityOptions);
 }
@@ -442,13 +452,19 @@ export function unique<const Name extends string>(name: Name): Name {
  * type User = InferEntityOutput<typeof user>; // { id: string; name: string }
  * ```
  */
-export function passthrough<Value>(): StandardSchemaV1<unknown, Value> {
+export function passthrough<Value>(): StandardSchemaV1<
+  NormalizeObject<Value>,
+  NormalizeObject<Value>
+> {
   return {
     "~standard": {
       version: 1,
       vendor: "tanstackstart-db",
-      validate: (value: unknown) => ({ value: value as Value }),
-      types: undefined as unknown as { input: Value; output: Value },
+      validate: (value: unknown) => ({ value: value as NormalizeObject<Value> }),
+      types: undefined as unknown as {
+        input: NormalizeObject<Value>;
+        output: NormalizeObject<Value>;
+      },
     },
   };
 }

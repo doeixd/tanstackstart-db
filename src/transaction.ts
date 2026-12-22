@@ -61,8 +61,9 @@ export interface CreateSubmissionOptions<Input, Result> {
    * getter so the value is captured at the latest possible moment. */
   readonly getTransaction?: () => Transaction | undefined;
   readonly run: () => Result | Promise<Result>;
-  readonly onError?: (error: unknown) => void;
-  readonly onSettled?: () => void;
+  readonly onSuccess?: (value: Result) => void | Promise<void>;
+  readonly onError?: (error: unknown) => void | Promise<void>;
+  readonly onSettled?: () => void | Promise<void>;
 }
 
 /** Build a {@link DbActionSubmission}. The `run` callback is invoked
@@ -72,6 +73,7 @@ export function createDbActionSubmission<Input, Result>({
   input,
   getTransaction,
   run,
+  onSuccess,
   onError,
   onSettled,
 }: CreateSubmissionOptions<Input, Result>): DbActionSubmission<Input, Result> {
@@ -89,6 +91,12 @@ export function createDbActionSubmission<Input, Result>({
     rejectPersisted = reject;
   });
 
+  // Prevent unhandled-rejection warnings when a caller awaits only `submission`
+  // / `submission.result` OR only `submission.persisted`. Both promises still
+  // reject with the original error whenever explicitly awaited.
+  void resultPromise.catch(() => {});
+  void persistedPromise.catch(() => {});
+
   let currentStatus: DbActionStatus = "pending";
 
   void Promise.resolve()
@@ -97,18 +105,43 @@ export function createDbActionSubmission<Input, Result>({
       return run();
     })
     .then(
-      (value) => {
+      async (value) => {
         currentStatus = "completed";
+        if (onSuccess) {
+          try {
+            await onSuccess(value);
+          } catch {
+            // Hook errors are surfaced via ActionDefinition.onHookError by createAction.
+          }
+        }
+        if (onSettled) {
+          try {
+            await onSettled();
+          } catch {
+            // Hook errors are surfaced via ActionDefinition.onHookError by createAction.
+          }
+        }
         resolveResult?.(value);
         resolvePersisted?.();
-        onSettled?.();
       },
-      (error: unknown) => {
+      async (error: unknown) => {
         currentStatus = "failed";
+        if (onError) {
+          try {
+            await onError(error);
+          } catch {
+            // Hook errors are surfaced via ActionDefinition.onHookError by createAction.
+          }
+        }
+        if (onSettled) {
+          try {
+            await onSettled();
+          } catch {
+            // Hook errors are surfaced via ActionDefinition.onHookError by createAction.
+          }
+        }
         rejectResult?.(error);
         rejectPersisted?.(error);
-        onError?.(error);
-        onSettled?.();
       },
     );
 
@@ -127,6 +160,15 @@ export function createDbActionSubmission<Input, Result>({
       return resultPromise.then(onfulfilled, onrejected);
     },
   };
+}
+
+/**
+ * Wait for a TanStack DB 1.0+ `Transaction` to settle (`when("settled")`).
+ * No-op if `transaction` is `undefined`.
+ */
+export async function awaitTransactionSettled(transaction: Transaction | undefined): Promise<void> {
+  if (!transaction) return;
+  await transaction.when("settled");
 }
 
 /** Type-guard for {@link DbActionSubmission}. Useful when an action is

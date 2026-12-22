@@ -1,7 +1,4 @@
-import type { Collection, CollectionConfig, UtilsRecord } from "@tanstack/db";
-import { useMemo, useSyncExternalStore } from "react";
-import type { DbView, InferView } from "./index.ts";
-import { pickView } from "./view.ts";
+import type { CollectionConfig, UtilsRecord } from "@tanstack/db";
 
 /**
  * A single live event delivered to subscribers. Wire format follows the
@@ -20,7 +17,8 @@ export type LiveEvent<TValue = unknown> =
   | {
       readonly type: "update";
       readonly entity: string;
-      readonly value: TValue;
+      readonly id?: string | number;
+      readonly value?: TValue;
       readonly changed?: ReadonlyArray<string>;
       readonly eventId?: string;
     }
@@ -71,7 +69,18 @@ export interface LiveSubscribeOptions {
 /**
  * Connection state of a {@link LiveClient}.
  */
-export type LiveClientStatus = "idle" | "connecting" | "open" | "reconnecting" | "closed" | "error";
+export type LiveClientStatus =
+  | "idle"
+  | "connecting"
+  | "open"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "closed"
+  | "error";
+
+/** Alias for {@link LiveClientStatus}. */
+export type LiveConnectionStatus = LiveClientStatus;
 
 /**
  * Options for {@link createLiveClient}.
@@ -107,6 +116,17 @@ export interface CreateLiveClientOptions {
   /** Maximum reconnect delay in milliseconds. Defaults to `30000`. */
   readonly maxReconnectDelay?: number;
   /**
+   * Maximum number of consecutive reconnect attempts before transitioning
+   * to `"disconnected"` and reporting an error. Defaults to `Infinity`.
+   */
+  readonly maxReconnectAttempts?: number;
+  /**
+   * Apply full-jitter exponential backoff (`[1, cap]` when `reconnectDelay > 0`)
+   * to avoid thundering-herd reconnect storms. Defaults to `true`. Set to
+   * `false` for deterministic exponential backoff.
+   */
+  readonly jitter?: boolean;
+  /**
    * Maximum number of events buffered per subscriber before older
    * events are dropped. Defaults to `1000`. Mirrors fate's
    * `maxQueueSize` so a slow subscriber cannot grow memory unbounded.
@@ -117,6 +137,8 @@ export interface CreateLiveClientOptions {
     error: Error,
     context: { kind: "parse" | "send" | "sse" | "callback" },
   ) => void;
+  /** Optional simplified error callback invoked alongside `onLiveError`. */
+  readonly onError?: (error: Error) => void;
   /** Custom headers attached to control POSTs. */
   readonly headers?: Record<string, string>;
 }
@@ -150,13 +172,24 @@ export interface LiveClient {
     options?: LiveSubscribeOptions,
   ): () => void;
   /**
+   * Subscribe to connection status transitions. Invoked whenever `status`
+   * changes. Returns an unsubscribe function.
+   */
+  onStatusChange(listener: (status: LiveConnectionStatus) => void): () => void;
+  /** Alias for {@link onStatusChange}. */
+  subscribeStatus(listener: (status: LiveConnectionStatus) => void): () => void;
+  /**
    * Send a control message to the server. Most callers should use
    * `subscribe` instead — this is exposed for advanced use cases
    * (e.g. batched subscribe).
    */
   sendControl(message: LiveControlMessage): Promise<void>;
-  /** Permanently close the client. Reopening requires a new client. */
+  /** Permanently close the client (transitions status to `"closed"`). Reopening requires a new client. */
   close(): void;
+  /** Disconnect and tear down the client (transitions status to `"disconnected"`). */
+  disconnect(): void;
+  /** Explicit resource disposal alias for `disconnect()`. */
+  [Symbol.dispose](): void;
 }
 
 type Subscriber = {
@@ -201,8 +234,19 @@ const DEFAULTS = {
   reconnect: true,
   reconnectDelay: 1000,
   maxReconnectDelay: 30000,
+  maxReconnectAttempts: Number.POSITIVE_INFINITY,
+  jitter: true,
   maxQueueSize: 1000,
 } as const;
+
+const SSE_EVENT_NAMES = [
+  "connected",
+  "__dropped",
+  "entity.create",
+  "entity.update",
+  "entity.delete",
+  "entity.invalid",
+] as const;
 
 const resolveCtor = (ctor: EventSourceCtor | undefined): EventSourceCtor => {
   if (ctor) return ctor;
@@ -242,13 +286,13 @@ const matches = (sub: Subscriber, event: LiveEvent): boolean => {
     // a subscriber filters by `"1"` (string), or vice versa. Compare
     // via `String(...)` to avoid silently dropping events.
     const subId = String(sub.id);
-    if ("id" in event) {
-      if (String((event as { id: string | number }).id) !== subId) return false;
-    } else if ("value" in event) {
-      const value = (event as { value: { id?: string | number } }).value;
+    if ("id" in event && event.id !== undefined) {
+      if (String(event.id) !== subId) return false;
+    } else if ("value" in event && event.value !== undefined) {
+      const value = event.value as { id?: string | number };
       if (value.id === undefined) return false;
       if (String(value.id) !== subId) return false;
-    } else {
+    } else if (event.type !== "invalid") {
       return false;
     }
   }
@@ -288,8 +332,11 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
     reconnect = DEFAULTS.reconnect,
     reconnectDelay = DEFAULTS.reconnectDelay,
     maxReconnectDelay = DEFAULTS.maxReconnectDelay,
+    maxReconnectAttempts = DEFAULTS.maxReconnectAttempts,
+    jitter = DEFAULTS.jitter,
     maxQueueSize = DEFAULTS.maxQueueSize,
     onLiveError,
+    onError,
     headers,
   } = options;
 
@@ -297,29 +344,49 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
   const EventSourceImpl = resolveCtor(eventSourceCtor);
 
   const subscribers = new Set<Subscriber>();
+  const statusListeners = new Set<(status: LiveConnectionStatus) => void>();
   let connectionId: string | null = null;
   let es: EventSourceLike | null = null;
+  let attachedListener: ((ev: Event) => unknown) | null = null;
   let status: LiveClientStatus = "idle";
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
   let lastEventId: string | null = null;
 
-  const setStatus = (next: LiveClientStatus) => {
-    status = next;
-  };
-
   const emitError = (err: unknown, kind: "parse" | "send" | "sse" | "callback") => {
-    if (!onLiveError) {
+    const error = err instanceof Error ? err : new Error(String(err));
+    if (!onLiveError && !onError) {
       // Default: log to console.error so errors aren't silently dropped.
       // eslint-disable-next-line no-console
-      console.error(`[live-client] ${kind} error:`, err);
+      console.error(`[live-client] ${kind} error:`, error);
       return;
     }
-    try {
-      onLiveError(err instanceof Error ? err : new Error(String(err)), { kind });
-    } catch {
-      // swallow user-callback errors
+    if (onLiveError) {
+      try {
+        onLiveError(error, { kind });
+      } catch {
+        // swallow user-callback errors
+      }
+    }
+    if (onError) {
+      try {
+        onError(error);
+      } catch {
+        // swallow user-callback errors
+      }
+    }
+  };
+
+  const setStatus = (next: LiveClientStatus) => {
+    if (status === next) return;
+    status = next;
+    for (const listener of Array.from(statusListeners)) {
+      try {
+        listener(next);
+      } catch (err) {
+        emitError(err, "callback");
+      }
     }
   };
 
@@ -422,6 +489,7 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
         const isReconnect = connectionId !== null && connectionId !== newId;
         const wasUnassigned = connectionId === null;
         connectionId = newId;
+        setStatus("connected");
         // Re-subscribe on the FIRST connect AND on every reconnect. The
         // server forgets subscriptions on a new connectionId, so we
         // must always re-issue the subscribe control messages.
@@ -432,22 +500,40 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       return;
     }
 
-    if (type === "create" || type === "update") {
+    if (type === "create") {
       if (typeof entity !== "string") return;
       const value = obj["value"];
       if (!value || typeof value !== "object") return;
+      dispatch({
+        type: "create",
+        entity,
+        value,
+        ...(eventId ? { eventId } : {}),
+      });
+      return;
+    }
+
+    if (type === "update") {
+      if (typeof entity !== "string") return;
+      const rawId = obj["id"];
+      const id = typeof rawId === "string" || typeof rawId === "number" ? rawId : undefined;
+      const rawValue = obj["value"];
+      const value = rawValue && typeof rawValue === "object" ? rawValue : undefined;
       const changed = Array.isArray(obj["changed"])
         ? (obj["changed"] as ReadonlyArray<string>).filter(
             (c): c is string => typeof c === "string",
           )
         : undefined;
+      // Accept full-row updates (`value`) as well as partial field-only updates (`id` + `changed`).
+      if (value === undefined && id === undefined) return;
       dispatch({
-        type,
+        type: "update",
         entity,
-        value,
+        ...(id !== undefined ? { id } : {}),
+        ...(value !== undefined ? { value } : {}),
         ...(changed ? { changed } : {}),
         ...(eventId ? { eventId } : {}),
-      } as LiveEvent);
+      });
       return;
     }
 
@@ -459,44 +545,90 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       return;
     }
 
-    if (type === "invalid") {
-      if (typeof entity !== "string") return;
-      dispatch({ type, entity, ...(eventId ? { eventId } : {}) } as LiveEvent);
+    if (type === "invalid" || type === "__dropped") {
+      if (typeof entity === "string" && entity.length > 0) {
+        dispatch({ type: "invalid", entity, ...(eventId ? { eventId } : {}) });
+        return;
+      }
+      // Connection-scoped invalidation or dropped-frame notice: notify all active entities.
+      const entities = new Set<string>();
+      for (const sub of subscribers) {
+        if (!sub.closed) entities.add(sub.entity);
+      }
+      for (const activeEntity of entities) {
+        dispatch({ type: "invalid", entity: activeEntity, ...(eventId ? { eventId } : {}) });
+      }
       return;
     }
   };
 
+  const detach = (esInstance: EventSourceLike) => {
+    esInstance.onopen = null;
+    esInstance.onmessage = null;
+    esInstance.onerror = null;
+    if (attachedListener) {
+      for (const eventName of SSE_EVENT_NAMES) {
+        esInstance.removeEventListener(eventName, attachedListener);
+      }
+      attachedListener = null;
+    }
+    esInstance.close();
+  };
+
   const attach = (esInstance: EventSourceLike) => {
     es = esInstance;
+    const onMessage = (ev: Event) => {
+      if (es !== esInstance || closed) return;
+      handleMessage(ev as MessageEvent);
+    };
+    attachedListener = onMessage;
     esInstance.onopen = () => {
+      if (es !== esInstance || closed) return;
       reconnectAttempts = 0;
       setStatus("open");
     };
-    esInstance.onmessage = (ev) => handleMessage(ev as MessageEvent);
+    esInstance.onmessage = (ev) => {
+      if (es !== esInstance || closed) return;
+      handleMessage(ev as MessageEvent);
+    };
     esInstance.onerror = (err) => {
+      if (es !== esInstance || closed) return;
       emitError(err, "sse");
       if (esInstance.readyState === READY_STATE.CLOSED) {
         if (closed) return;
-        if (reconnect) scheduleReconnect();
+        if (reconnect) {
+          scheduleReconnect();
+        } else {
+          detach(esInstance);
+          es = null;
+          setStatus("disconnected");
+        }
       } else {
         setStatus("reconnecting");
       }
     };
-    esInstance.addEventListener("entity.create", (ev) => handleMessage(ev as MessageEvent));
-    esInstance.addEventListener("entity.update", (ev) => handleMessage(ev as MessageEvent));
-    esInstance.addEventListener("entity.delete", (ev) => handleMessage(ev as MessageEvent));
-    esInstance.addEventListener("entity.invalid", (ev) => handleMessage(ev as MessageEvent));
+    for (const eventName of SSE_EVENT_NAMES) {
+      esInstance.addEventListener(eventName, onMessage);
+    }
   };
 
   const open = () => {
     if (closed) return;
+    if (es) {
+      detach(es);
+      es = null;
+    }
     setStatus("connecting");
     let instance: EventSourceLike;
     try {
       instance = new EventSourceImpl(url, { withCredentials: true });
     } catch (err) {
       emitError(err, "sse");
-      if (reconnect) scheduleReconnect();
+      if (reconnect) {
+        scheduleReconnect();
+      } else {
+        setStatus("disconnected");
+      }
       return;
     }
     attach(instance);
@@ -505,8 +637,25 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
   const scheduleReconnect = () => {
     if (closed) return;
     if (reconnectTimer !== null) return;
+    if (reconnectAttempts >= maxReconnectAttempts) {
+      if (es) {
+        detach(es);
+        es = null;
+      }
+      setStatus("disconnected");
+      emitError(
+        new Error(`LiveClient: maximum reconnect attempts (${maxReconnectAttempts}) reached`),
+        "sse",
+      );
+      return;
+    }
     setStatus("reconnecting");
-    const delay = Math.min(reconnectDelay * 2 ** reconnectAttempts, maxReconnectDelay);
+    const cap = Math.min(maxReconnectDelay, reconnectDelay * 2 ** reconnectAttempts);
+    const delay = jitter
+      ? reconnectDelay > 0
+        ? Math.max(1, Math.floor(Math.random() * cap))
+        : Math.floor(Math.random() * cap)
+      : cap;
     reconnectAttempts += 1;
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
@@ -514,7 +663,7 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
     }, delay);
   };
 
-  const close = () => {
+  const teardownClient = (finalStatus: "closed" | "disconnected") => {
     if (closed) return;
     closed = true;
     if (reconnectTimer !== null) {
@@ -522,7 +671,7 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       reconnectTimer = null;
     }
     if (es) {
-      es.close();
+      detach(es);
       es = null;
     }
     // Mark every subscriber as closed and remove them from the set so
@@ -532,7 +681,19 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
     }
     subscribers.clear();
     connectionId = null;
-    setStatus("closed");
+    setStatus(finalStatus);
+    statusListeners.clear();
+  };
+
+  const close = () => teardownClient("closed");
+  const disconnect = () => teardownClient("disconnected");
+
+  const onStatusChange: LiveClient["onStatusChange"] = (listener) => {
+    if (closed) return () => {};
+    statusListeners.add(listener);
+    return () => {
+      statusListeners.delete(listener);
+    };
   };
 
   const subscribe: LiveClient["subscribe"] = (entity, callback, options) => {
@@ -581,8 +742,12 @@ export function createLiveClient(options: CreateLiveClientOptions): LiveClient {
       return lastEventId;
     },
     subscribe,
+    onStatusChange,
+    subscribeStatus: onStatusChange,
     sendControl,
     close,
+    disconnect,
+    [Symbol.dispose]: disconnect,
   };
 }
 
@@ -677,7 +842,7 @@ type SyncWriteMessage<TItem extends object, TKey extends string | number> =
  */
 export function liveCollectionOptions<TItem extends object & { id: string | number }>(
   config: LiveCollectionConfig<TItem>,
-): CollectionConfig<TItem> & { utils: LiveUtils<TItem> } {
+): CollectionConfig<TItem, string | number, never, LiveUtils<TItem>> & { utils: LiveUtils<TItem> } {
   const getKey = config.getKey ?? ((item: TItem) => item.id);
   const live = config.live;
   const subscribers = new Set<(event: LiveEvent<TItem>) => void>();
@@ -710,6 +875,38 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
       }
     | undefined;
 
+  const itemsCache = new Map<string | number, TItem>();
+  const getItems = (): ReadonlyArray<TItem> => Array.from(itemsCache.values());
+
+  const upsertItems = (
+    prims: {
+      readonly begin: () => void;
+      readonly write: (message: SyncWriteMessage<TItem, string | number>) => void;
+      readonly commit: () => void;
+    },
+    items: ReadonlyArray<TItem>,
+  ) => {
+    if (items.length === 0) return;
+    prims.begin();
+    for (const item of items) {
+      const key = getKey(item);
+      if (itemsCache.has(key)) {
+        prims.write({ type: "update", value: item });
+      } else {
+        prims.write({ type: "insert", value: item });
+      }
+      itemsCache.set(key, item);
+    }
+    prims.commit();
+  };
+
+  const refetch = async (): Promise<void> => {
+    if (!config.initialFetch) return;
+    const items = await config.initialFetch();
+    if (!syncPrims) return;
+    upsertItems(syncPrims, items);
+  };
+
   const sync = (params: {
     readonly begin: () => void;
     readonly write: (message: SyncWriteMessage<TItem, string | number>) => void;
@@ -727,45 +924,50 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
       void (async () => {
         try {
           const items = await config.initialFetch!();
-          if (items.length > 0) {
-            begin();
-            for (const item of items) write({ type: "insert", value: item });
-            commit();
-          }
+          if (syncPrims) upsertItems(syncPrims, items);
         } catch {
-          // swallow initial fetch errors; users handle via their own loader
+          // initialFetch errors are surfaced via user loaders / refetch
         } finally {
           markReady();
         }
       })();
     }
 
-    // Live subscription
+    // Single live subscription (drives both collection writes and `itemsCache`).
     liveUnsubscribe = live.subscribe<TItem>(
       config.entity,
       (event) => {
         currentEvent = event;
         notify();
         if (event.type === "create") {
+          const key = getKey(event.value);
           begin();
-          write({ type: "insert", value: event.value });
+          write({ type: itemsCache.has(key) ? "update" : "insert", value: event.value });
           commit();
+          itemsCache.set(key, event.value);
         } else if (event.type === "update") {
-          begin();
-          write({ type: "update", value: event.value });
-          commit();
+          if (event.value !== undefined) {
+            const key = getKey(event.value);
+            begin();
+            write({ type: itemsCache.has(key) ? "update" : "insert", value: event.value });
+            commit();
+            itemsCache.set(key, event.value);
+          } else if (config.initialFetch) {
+            // Partial field-only update without payload: refetch authoritative rows.
+            void refetch().catch(() => {});
+          }
         } else if (event.type === "delete") {
           const id = event.id;
+          itemsCache.delete(id);
           if (config.onDeleteMissing) {
-            // If `onDeleteMissing` returns true, the user has handled
-            // the delete externally and we should NOT issue our own
-            // delete write (the row may not be in the collection).
             const handled = config.onDeleteMissing(id);
             if (handled === true) return;
           }
           begin();
           write({ type: "delete", key: id });
           commit();
+        } else if (event.type === "invalid" && config.initialFetch) {
+          void refetch().catch(() => {});
         }
       },
       config.fields ? { fields: [...config.fields] } : undefined,
@@ -776,28 +978,9 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
         liveUnsubscribe();
         liveUnsubscribe = null;
       }
+      itemsCache.clear();
       syncPrims = undefined;
     };
-  };
-
-  const refetch = async (): Promise<void> => {
-    if (!config.initialFetch) return;
-    const items = await config.initialFetch();
-    if (!syncPrims) return;
-    if (items.length === 0) return;
-    syncPrims.begin();
-    for (const item of items) {
-      // Use `insert`; TanStack DB will convert to `update` for keys
-      // with equal values, and throw DuplicateKeySyncError for keys
-      // with different values. The server should send the latest
-      // version of each row, so this matches the intended contract.
-      try {
-        syncPrims.write({ type: "insert", value: item });
-      } catch {
-        // Duplicate key — the collection already has this row. Skip.
-      }
-    }
-    syncPrims.commit();
   };
 
   const subscribe = (
@@ -813,28 +996,6 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
       subscribers.delete(callback);
     };
   };
-
-  // Local cache of items for `getItems`. Updated on every write through
-  // sync primitives so the helper returns real data instead of `[]`.
-  const itemsCache = new Map<string | number, TItem>();
-  const getItems = (): ReadonlyArray<TItem> => {
-    return Array.from(itemsCache.values());
-  };
-
-  // Track items via a side subscription so the cache stays in sync.
-  let cacheLiveUnsubscribe: (() => void) | null = null;
-  cacheLiveUnsubscribe = live.subscribe<TItem>(
-    config.entity,
-    (event) => {
-      if (event.type === "create" || event.type === "update") {
-        const key = getKey(event.value);
-        itemsCache.set(key, event.value);
-      } else if (event.type === "delete") {
-        itemsCache.delete(event.id);
-      }
-    },
-    config.fields ? { fields: [...config.fields] } : undefined,
-  );
 
   return {
     id: config.id,
@@ -853,76 +1014,17 @@ export function liveCollectionOptions<TItem extends object & { id: string | numb
           liveUnsubscribe();
           liveUnsubscribe = null;
         }
-        if (cacheLiveUnsubscribe) {
-          cacheLiveUnsubscribe();
-          cacheLiveUnsubscribe = null;
-        }
         subscribers.clear();
         itemsCache.clear();
         syncPrims = undefined;
       },
     },
-  } as CollectionConfig<TItem> & { utils: LiveUtils<TItem> };
+  } as CollectionConfig<TItem, string | number, never, LiveUtils<TItem>> & {
+    utils: LiveUtils<TItem>;
+  };
 }
 
-/**
- * Options for {@link useLiveCollection}.
- */
-export interface UseLiveCollectionOptions<TItem extends object, View extends DbView> {
-  /** The live collection to read from. */
-  readonly collection: Collection<TItem, string | number>;
-  /** Optional view to project items through. */
-  readonly view?: View;
-}
-
-/**
- * Reactively read all items from a live collection, optionally
- * projected through a view. Re-renders when the collection changes
- * (which happens automatically when the live bus pushes events).
- *
- * @typeParam TItem - the item type in the collection.
- * @typeParam View - the view type to project items through.
- *
- * @example
- * ```ts
- * const items = useLiveCollection({ collection: posts, view: PostView });
- * ```
- */
-export function useLiveCollection<TItem extends object, View extends DbView = DbView<TItem>>(
-  options: UseLiveCollectionOptions<TItem, View>,
-): ReadonlyArray<View extends DbView ? InferView<View> : TItem> {
-  const { collection, view } = options;
-
-  const versionRef = useMemo(() => ({ current: 0 }), []);
-
-  useSyncExternalStore(
-    (callback) => {
-      const sub = (
-        collection as unknown as {
-          subscribeChanges: (cb: () => void) => { unsubscribe: () => void };
-        }
-      ).subscribeChanges(() => {
-        versionRef.current += 1;
-        callback();
-      });
-      return () => sub.unsubscribe();
-    },
-    () => versionRef.current,
-    () => versionRef.current,
-  );
-
-  const rawItems = useMemo(
-    () => (collection as unknown as { toArray: () => Array<TItem> }).toArray(),
-    // versionRef.current changes when the collection changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [collection, versionRef.current],
-  );
-
-  return useMemo(() => {
-    if (!view)
-      return rawItems as unknown as ReadonlyArray<View extends DbView ? InferView<View> : TItem>;
-    return rawItems.map((item) => pickView(view, item as never)) as unknown as ReadonlyArray<
-      View extends DbView ? InferView<View> : TItem
-    >;
-  }, [rawItems, view]);
+export interface LiveCollectionLike<TItem extends object> {
+  readonly toArray: ReadonlyArray<TItem>;
+  readonly subscribeChanges: (callback: () => void) => { unsubscribe: () => void };
 }

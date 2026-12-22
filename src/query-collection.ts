@@ -2,6 +2,7 @@ import {
   createCollection,
   type Collection,
   type DeleteMutationFnParams,
+  type InferSchemaOutput,
   type InsertMutationFnParams,
   type UpdateMutationFnParams,
 } from "@tanstack/db";
@@ -12,7 +13,12 @@ import {
 } from "@tanstack/query-db-collection";
 import type { QueryFunctionContext, QueryKey } from "@tanstack/query-core";
 import { nativeCollection, type EntityId } from "./collection.ts";
-import { queryCollection as defineQueryCollection, type QueryCollectionDefinition } from "./db.ts";
+import {
+  queryCollection as defineQueryCollection,
+  type QueryCollectionDefinition,
+} from "./collection-definition.ts";
+import { readConfirmedValues, readDebugValues } from "./internal/confirmed-state.ts";
+import { wrapSchemaForCollection } from "./internal/validation.ts";
 import type { StandardSchemaV1 } from "./schema.ts";
 
 type QueryFn<Value> = (
@@ -65,7 +71,7 @@ export type QueryCollectionApiOptions<Value extends Record<string, unknown>> = O
 function confirmedValues<Value extends Record<string, unknown>>(
   engine: Collection<Value, EntityId>,
 ): ReadonlyArray<Value> {
-  return [...engine._state.syncedData.values()];
+  return readConfirmedValues(engine) ?? [];
 }
 
 /**
@@ -111,67 +117,180 @@ export function queryCollection<Value extends Record<string, unknown>>(
       const insertMutation = mutations?.insert;
       const updateMutation = mutations?.update;
       const deleteMutation = mutations?.delete;
-      const engine = createCollection(
-        queryCollectionOptions({
-          ...config,
-          id: config.id ?? entityName,
-          getKey: config.getKey ?? ((value: Value) => value[key] as EntityId),
-          schema: config.schema ?? schema,
-          onInsert:
-            config.onInsert ??
-            (insertMutation
-              ? async ({ transaction }: InsertMutationFnParams<Value, EntityId>) => {
-                  await insertMutation(
-                    transaction.mutations.map((mutation) => mutation.modified as Value),
-                  );
-                }
-              : undefined),
-          onUpdate:
-            config.onUpdate ??
-            (updateMutation
-              ? async ({ transaction }: UpdateMutationFnParams<Value, EntityId>) => {
-                  await updateMutation(
-                    transaction.mutations.map((mutation) => ({
-                      id: mutation.key,
-                      changes: mutation.changes as Partial<Value>,
-                    })),
-                  );
-                }
-              : undefined),
-          onDelete:
-            config.onDelete ??
-            (deleteMutation
-              ? async ({ transaction }: DeleteMutationFnParams<Value, EntityId>) => {
-                  await deleteMutation(transaction.mutations.map((mutation) => mutation.key));
-                }
-              : undefined),
-        } as never),
+      const shouldRefetch = (result: unknown): boolean =>
+        !(
+          typeof result === "object" &&
+          result !== null &&
+          "refetch" in result &&
+          (result as { readonly refetch?: unknown }).refetch === false
+        );
+
+      const wrappedSchema = wrapSchemaForCollection(config.schema ?? schema);
+      const getKey = config.getKey ?? ((value: Value) => value[key] as EntityId);
+      const queryFn = (
+        context: QueryFunctionContext<QueryKey>,
+      ): Array<Value> | Promise<Array<Value>> => {
+        const result = config.queryFn(context);
+        return Array.isArray(result)
+          ? [...result]
+          : Promise.resolve(result).then((rows) => [...rows]);
+      };
+      const onInsert =
+        config.onInsert ??
+        (insertMutation
+          ? async ({
+              transaction,
+              collection,
+            }: InsertMutationFnParams<Value, EntityId, QueryCollectionUtils<Value, EntityId>>) => {
+              const res = await insertMutation(
+                transaction.mutations.map((mutation) => mutation.modified),
+              );
+              if (shouldRefetch(res)) {
+                await collection.utils.refetch();
+              }
+            }
+          : undefined);
+      const onUpdate =
+        config.onUpdate ??
+        (updateMutation
+          ? async ({
+              transaction,
+              collection,
+            }: UpdateMutationFnParams<Value, EntityId, QueryCollectionUtils<Value, EntityId>>) => {
+              const res = await updateMutation(
+                transaction.mutations.map((mutation) => ({
+                  id: mutation.key,
+                  changes: mutation.changes,
+                })),
+              );
+              if (shouldRefetch(res)) {
+                await collection.utils.refetch();
+              }
+            }
+          : undefined);
+      const onDelete =
+        config.onDelete ??
+        (deleteMutation
+          ? async ({
+              transaction,
+              collection,
+            }: DeleteMutationFnParams<Value, EntityId, QueryCollectionUtils<Value, EntityId>>) => {
+              const res = await deleteMutation(
+                transaction.mutations.map((mutation) => mutation.key),
+              );
+              if (shouldRefetch(res)) {
+                await collection.utils.refetch();
+              }
+            }
+          : undefined);
+
+      const {
+        schema: _ignoredSchema,
+        getKey: _ignoredGetKey,
+        queryFn: _ignoredQueryFn,
+        onInsert: _ignoredOnInsert,
+        onUpdate: _ignoredOnUpdate,
+        onDelete: _ignoredOnDelete,
+        ...restConfig
+      } = config;
+
+      const engine = (
+        wrappedSchema
+          ? (() => {
+              const queryConfig: Omit<
+                QueryCollectionConfig<Value, QueryFn<Value>, unknown, QueryKey, EntityId>,
+                "schema"
+              > & {
+                schema: StandardSchemaV1<unknown, Value>;
+              } = {
+                ...restConfig,
+                id: restConfig.id ?? entityName,
+                queryFn,
+                getKey,
+                schema: wrappedSchema,
+                onInsert,
+                onUpdate,
+                onDelete,
+              };
+              return createCollection(
+                queryCollectionOptions(
+                  queryConfig as QueryCollectionConfig<
+                    InferSchemaOutput<StandardSchemaV1<unknown, Value>>,
+                    (
+                      context: QueryFunctionContext<QueryKey>,
+                    ) =>
+                      | Array<InferSchemaOutput<StandardSchemaV1<unknown, Value>>>
+                      | Promise<Array<InferSchemaOutput<StandardSchemaV1<unknown, Value>>>>,
+                    unknown,
+                    QueryKey,
+                    EntityId,
+                    StandardSchemaV1<unknown, Value>
+                  > & {
+                    schema: StandardSchemaV1<unknown, Value>;
+                  },
+                ),
+              );
+            })()
+          : (() => {
+              const queryConfig: QueryCollectionConfig<
+                Value,
+                QueryFn<Value>,
+                unknown,
+                QueryKey,
+                EntityId
+              > = {
+                ...restConfig,
+                id: restConfig.id ?? entityName,
+                queryFn,
+                getKey,
+                onInsert,
+                onUpdate,
+                onDelete,
+              };
+              return createCollection(
+                queryCollectionOptions(
+                  queryConfig as QueryCollectionConfig<
+                    Value,
+                    (
+                      context: QueryFunctionContext<QueryKey>,
+                    ) => Array<Value> | Promise<Array<Value>>,
+                    unknown,
+                    QueryKey,
+                    EntityId
+                  >,
+                ),
+              );
+            })()
       ) as Collection<Value, EntityId> & {
         readonly utils: QueryCollectionUtils<Value, EntityId>;
       };
 
       return nativeCollection(key, engine, {
         dehydrate: confirmedValues,
-        hydrate: (collection, values) => {
-          (
-            collection as Collection<Value, EntityId> & {
-              readonly utils: QueryCollectionUtils<Value, EntityId>;
-            }
-          ).utils.writeUpsert([...values]);
+        dehydrateDebug: readDebugValues,
+        hydrate: (_collection, values) => {
+          void engine.utils.writeUpsert([...values]).catch(() => {
+            // Async sync commit failures surface via the collection error status.
+          });
         },
-        status: (collection) => {
-          const utils = (
-            collection as Collection<Value, EntityId> & {
-              readonly utils: QueryCollectionUtils<Value, EntityId>;
-            }
-          ).utils;
-          const queryKey =
-            typeof config.queryKey === "function" ? config.queryKey({}) : config.queryKey;
+        status: () => {
+          const utils = engine.utils;
+          let queryKey: QueryKey | undefined;
+          try {
+            queryKey =
+              typeof config.queryKey === "function" ? config.queryKey({}) : config.queryKey;
+          } catch {
+            queryKey = undefined;
+          }
+          const lastError = "lastError" in utils ? utils.lastError : undefined;
           return {
             isLoading: utils.isLoading,
             isRefetching: utils.isRefetching,
-            isStale: config.queryClient.getQueryCache().find({ queryKey })?.isStale() ?? false,
-            error: utils.lastError,
+            isStale:
+              queryKey !== undefined
+                ? (config.queryClient.getQueryCache().find({ queryKey })?.isStale() ?? false)
+                : false,
+            error: lastError,
           };
         },
       });

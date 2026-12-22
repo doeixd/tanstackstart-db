@@ -1,8 +1,29 @@
 import { createOptimisticCache, type OptimisticCache } from "./cache.ts";
 import type { DbCollections } from "./collection.ts";
-import { DbAuthError } from "./errors.ts";
-import { createDbActionSubmission, type DbActionSubmission } from "./transaction.ts";
+import { DbActionError, DbAuthError, isDbActionError } from "./errors.ts";
+import type { StandardSchemaResult, StandardSchemaV1 } from "./schema.ts";
+import {
+  awaitTransactionSettled,
+  createDbActionSubmission,
+  type DbActionSubmission,
+} from "./transaction.ts";
 import { createOptimisticAction, type Transaction } from "@tanstack/db";
+
+export { DbActionError, isDbActionError };
+
+type StandardSchemaOutput<Schema extends StandardSchemaV1> =
+  NonNullable<Schema["~standard"]["types"]> extends { readonly output: infer Output }
+    ? Output
+    : unknown;
+
+/**
+ * Input validator accepted by {@link ActionDefinition.input} and
+ * {@link DbAction.input}: either a `(input) => input` validator function or a
+ * Standard Schema v1 object (Zod, Valibot, ArkType, `passthrough()`, etc.).
+ */
+export type ActionInputValidator<Input> =
+  | ((input: Input) => Input)
+  | StandardSchemaV1<unknown, Input>;
 
 /**
  * The context passed to every action lifecycle hook (`optimistic`, `run`,
@@ -19,9 +40,21 @@ import { createOptimisticAction, type Transaction } from "@tanstack/db";
  *
  * @typeParam Input - the action's parsed input type.
  */
+export interface ActionHookErrorInfo {
+  readonly hook: "onSuccess" | "onError" | "onSettled";
+  readonly actionName?: string;
+}
+
+export type ActionHookErrorHandler = (error: unknown, info: ActionHookErrorInfo) => void;
+
+export interface ActionCallOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface ActionContext<Input> {
   readonly input: Input;
   readonly cache: OptimisticCache;
+  readonly signal?: AbortSignal;
   setTransaction(transaction: Transaction | undefined): void;
 }
 
@@ -51,9 +84,9 @@ export interface ActionContext<Input> {
  * ```
  */
 export interface ActionDefinition<Input, Result> {
-  /** Optional input validator. Receives the raw input and returns the
-   * parsed input. */
-  readonly input?: (input: Input) => Input;
+  /** Optional input validator. Accepts either a `(input) => input` function
+   * or a Standard Schema v1 object (`StandardSchemaV1`). */
+  readonly input?: ActionInputValidator<Input>;
   /** Optional list of queries affected by this action. Used by the route
    * builder to mark dependent specs as pending while the action runs. */
   readonly affects?: (context: ActionContext<Input> & { readonly q: unknown }) => unknown;
@@ -69,7 +102,8 @@ export interface ActionDefinition<Input, Result> {
   /** Optional post-success invalidation hook. */
   readonly invalidate?: (context: ActionContext<Input>) => unknown;
   /** Optional authorization gate. Returning `false` (or a promise
-   * resolving to `false`) throws a {@link DbActionError}. */
+   * resolving to `false`) throws a {@link DbAuthError} (a subclass of
+   * {@link DbActionError}). */
   readonly authorize?: (context: ActionContext<Input>) => boolean | Promise<boolean>;
   /** Optional post-success hook. Receives the resolved result. */
   readonly onSuccess?: (result: Result, context: ActionContext<Input>) => void | Promise<void>;
@@ -77,6 +111,9 @@ export interface ActionDefinition<Input, Result> {
   readonly onError?: (error: unknown, context: ActionContext<Input>) => void | Promise<void>;
   /** Optional post-settled hook. Runs after `onSuccess` or `onError`. */
   readonly onSettled?: (context: ActionContext<Input>) => void | Promise<void>;
+  /** Optional error reporter for errors thrown inside `onSuccess`, `onError`,
+   * or `onSettled`. Never corrupts the action's own `result` promise. */
+  readonly onHookError?: ActionHookErrorHandler;
 }
 
 /**
@@ -92,6 +129,7 @@ export interface Submission<Input = unknown, Result = unknown> extends DbActionS
   Result
 > {
   readonly startedAt: number;
+  readonly actionName?: string;
   affected?: unknown;
   completedAt?: number;
   error?: unknown;
@@ -112,17 +150,34 @@ export interface LiveQueryTracker {
   isLoading(name: string): boolean;
   /** The total number of registered predicates across all keys. */
   size(): number;
+  /** Notify subscribers that a registered query's loading state changed. */
+  notify?: () => void;
 }
+
+export interface ActionTrackerOptions {
+  readonly maxSubmissionsPerAction?: number;
+  readonly onHookError?: ActionHookErrorHandler;
+}
+
+export const DEFAULT_MAX_SUBMISSIONS_PER_ACTION = 50;
 
 /**
  * The internal tracker that backs `db.pending` and `db.submissions`. Holds
  * the in-flight submission set, the per-action-name submission history,
- * and the {@link LiveQueryTracker} registry.
+ * the {@link LiveQueryTracker} registry, and a change subscription hook for
+ * reactive UI adapters (React & Solid 2.0).
  */
 export interface ActionTracker {
   readonly pending: Set<Submission>;
   readonly submissions: Map<string, Submission[]>;
   readonly liveQueries: LiveQueryTracker;
+  readonly maxSubmissionsPerAction?: number;
+  readonly onHookError?: ActionHookErrorHandler;
+  /** Subscribe to any change in pending submissions, submission history, or
+   * registered live-query loading state. */
+  subscribe(listener: () => void): () => void;
+  /** Notify all registered listeners of a state change. */
+  notify(): void;
 }
 
 /**
@@ -130,9 +185,26 @@ export interface ActionTracker {
  * `createStartDb(...)`; tests can also use this to drive `db.pending` and
  * `db.submissions` against hand-built submissions.
  */
-export function createActionTracker(): ActionTracker {
+export function createActionTracker(options: ActionTrackerOptions = {}): ActionTracker {
+  const maxSubmissionsPerAction =
+    options.maxSubmissionsPerAction ?? DEFAULT_MAX_SUBMISSIONS_PER_ACTION;
   const registry = new Map<ReadonlyArray<unknown>, Set<() => boolean>>();
+  const listeners = new Set<() => void>();
   let predicateCount = 0;
+
+  const notify = (): void => {
+    for (const listener of Array.from(listeners)) {
+      listener();
+    }
+  };
+
+  const subscribe = (listener: () => void): (() => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+
   const liveQueries: LiveQueryTracker = {
     register: (key, isLoading) => {
       let set = registry.get(key);
@@ -142,12 +214,14 @@ export function createActionTracker(): ActionTracker {
       }
       set.add(isLoading);
       predicateCount += 1;
+      notify();
       return () => {
         if (set && set.delete(isLoading)) {
           predicateCount -= 1;
           if (set.size === 0) {
             registry.delete(key);
           }
+          notify();
         }
       };
     },
@@ -161,8 +235,17 @@ export function createActionTracker(): ActionTracker {
       return false;
     },
     size: () => predicateCount,
+    notify,
   };
-  return { pending: new Set(), submissions: new Map(), liveQueries };
+  return {
+    pending: new Set(),
+    submissions: new Map(),
+    liveQueries,
+    maxSubmissionsPerAction,
+    onHookError: options.onHookError,
+    subscribe,
+    notify,
+  };
 }
 
 /**
@@ -197,7 +280,7 @@ export function createActionTracker(): ActionTracker {
  * ```
  */
 export interface DbAction<Input = void, Result = void> {
-  (input: Input): DbActionSubmission<Input, Result>;
+  (input: Input, options?: ActionCallOptions): DbActionSubmission<Input, Result>;
   /** The stable action name (e.g. `"post.like"`). Set by the route
    * builder or by `__setActionName(...)`. */
   readonly actionName?: string;
@@ -207,8 +290,12 @@ export interface DbAction<Input = void, Result = void> {
   with<Bound extends Partial<Input>>(input: Bound): DbAction<Omit<Input, keyof Bound>, Result>;
   /** Merge additional {@link ActionDefinition} fields into a new action. */
   extend(extension: Partial<ActionDefinition<Input, Result>>): DbAction<Input, Result>;
-  /** Replace the input validator. The new validator's input type becomes
-   * the new action's `Input`. */
+  /** Replace the input validator. Accepts a Standard Schema v1 object or a
+   * `(input) => input` validator function. The new validator's output type
+   * becomes the new action's `Input`. */
+  input<Schema extends StandardSchemaV1>(
+    schema: Schema,
+  ): DbAction<StandardSchemaOutput<Schema>, Result>;
   input<NextInput>(validator: (input: NextInput) => NextInput): DbAction<NextInput, Result>;
   /** Set the `affects` factory. */
   affects(
@@ -243,36 +330,101 @@ export interface DbAction<Input = void, Result = void> {
   ): DbAction<Input, Result>;
 }
 
-/**
- * The error type thrown by failed actions. Wraps the original cause
- * (any thrown value, including non-Error values) so callers can
- * distinguish user code from framework code with
- * {@link isDbActionError}.
- *
- * @example
- * ```ts
- * try {
- *   await likePost({ postId: "post_1" });
- * } catch (error) {
- *   if (isDbActionError(error)) {
- *     console.error("Action failed:", error.cause);
- *   }
- * }
- * ```
- */
-export class DbActionError extends Error {
-  readonly name = "DbActionError";
-  constructor(
-    message: string,
-    readonly cause?: unknown,
-  ) {
-    super(message);
+function isStandardSchema(value: unknown): value is StandardSchemaV1 {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    "~standard" in value &&
+    typeof (value as { readonly "~standard"?: unknown })["~standard"] === "object" &&
+    (value as { readonly "~standard"?: unknown })["~standard"] !== null &&
+    typeof (value as { readonly "~standard": { readonly validate?: unknown } })["~standard"]
+      .validate === "function"
+  );
+}
+
+function isPromiseLike<Value>(value: unknown): value is PromiseLike<Value> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { readonly then?: unknown }).then === "function"
+  );
+}
+
+function unwrapStandardSchemaResult<Input>(result: StandardSchemaResult<Input>): Input {
+  if (result.issues) {
+    throw new Error(
+      result.issues.map((issue) => issue.message).join(", ") || "Action input validation failed.",
+    );
+  }
+  return result.value;
+}
+
+type InputValidationOutcome<Input> =
+  | { readonly kind: "sync"; readonly value: Input }
+  | { readonly kind: "async"; readonly promise: Promise<Input> }
+  | { readonly kind: "error"; readonly error: unknown };
+
+function validateActionInput<Input>(
+  validator: ActionInputValidator<Input> | undefined,
+  mergedInput: Input,
+): InputValidationOutcome<Input> {
+  if (!validator) {
+    return { kind: "sync", value: mergedInput };
+  }
+  try {
+    if (isStandardSchema(validator)) {
+      const result = validator["~standard"].validate(mergedInput);
+      if (isPromiseLike<StandardSchemaResult<unknown>>(result)) {
+        const promise = Promise.resolve(result).then((resolved) =>
+          unwrapStandardSchemaResult(resolved as StandardSchemaResult<Input>),
+        );
+        // Prevent unhandled rejection warnings before `run()` awaits `promise`.
+        void promise.catch(() => {});
+        return { kind: "async", promise };
+      }
+      return {
+        kind: "sync",
+        value: unwrapStandardSchemaResult(result as StandardSchemaResult<Input>),
+      };
+    }
+    return { kind: "sync", value: validator(mergedInput) };
+  } catch (error) {
+    return { kind: "error", error };
   }
 }
 
-/** Type-guard for {@link DbActionError}. */
-export function isDbActionError(error: unknown): error is DbActionError {
-  return error instanceof DbActionError;
+function getAbortError(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException("Aborted", "AbortError");
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw getAbortError(signal);
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    return Promise.reject(getAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(getAbortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 export function createAction<Input, Result>(
@@ -283,9 +435,14 @@ export function createAction<Input, Result>(
     name?: string;
     readonly boundInput?: Partial<Input>;
     readonly q?: unknown;
+    readonly onHookError?: ActionHookErrorHandler;
   },
 ): DbAction<Input, Result> {
-  const invoke = (providedInput: Input): DbActionSubmission<Input, Result> => {
+  const invoke = (
+    providedInput: Input,
+    callOptions?: ActionCallOptions,
+  ): DbActionSubmission<Input, Result> => {
+    const signal = callOptions?.signal;
     const mergedInput =
       options.boundInput === undefined
         ? providedInput
@@ -293,41 +450,97 @@ export function createAction<Input, Result>(
             ...options.boundInput,
             ...(typeof providedInput === "object" && providedInput !== null ? providedInput : {}),
           } as Input);
-    const input = definition.input?.(mergedInput) ?? mergedInput;
+    const inputValidation = validateActionInput(definition.input, mergedInput);
+    let parsedInput: Input = inputValidation.kind === "sync" ? inputValidation.value : mergedInput;
     const cache = createOptimisticCache(options.collections);
     let transaction: Transaction | undefined;
     const context: ActionContext<Input> = {
-      input,
+      get input() {
+        return parsedInput;
+      },
       cache,
+      signal,
       setTransaction: (nextTransaction) => {
         transaction = nextTransaction;
       },
     };
-    const affected = definition.affects?.({
-      ...context,
-      q: options.q,
-    });
+    let submissionAffected =
+      !signal?.aborted && inputValidation.kind === "sync"
+        ? definition.affects?.({
+            ...context,
+            q: options.q,
+          })
+        : undefined;
+    const startedAt = Date.now();
+    let submissionCompletedAt: number | undefined;
+    let submissionError: unknown;
+    let rolledBack = false;
+
+    const rollbackOnce = (): void => {
+      if (rolledBack) return;
+      rolledBack = true;
+      cache.rollback();
+    };
+
+    const reportHookError = (hook: ActionHookErrorInfo["hook"], hookError: unknown): void => {
+      const handler = definition.onHookError ?? options.onHookError ?? options.tracker.onHookError;
+      handler?.(hookError, { hook, actionName: options.name });
+    };
+
+    const wrapActionError = (error: unknown): unknown => {
+      if (signal?.aborted && error === getAbortError(signal)) {
+        return error;
+      }
+      return error instanceof DbActionError ? error : new DbActionError("Action failed.", error);
+    };
 
     let submission: Submission<Input, Result>;
     const executeRun = async (acceptMutations?: () => void): Promise<Result> => {
       try {
-        const result = await definition.run(context);
-        await definition.invalidate?.(context);
+        throwIfAborted(signal);
+        const result = await raceWithAbort(Promise.resolve(definition.run(context)), signal);
+        throwIfAborted(signal);
+        if (definition.invalidate) {
+          await raceWithAbort(Promise.resolve(definition.invalidate(context)), signal);
+        }
+        throwIfAborted(signal);
         acceptMutations?.();
         cache.commit();
         return result;
       } catch (error) {
-        cache.rollback();
-        throw error instanceof DbActionError ? error : new DbActionError("Action failed.", error);
+        rollbackOnce();
+        throw wrapActionError(error);
       }
     };
+
     const dbSubmission = createDbActionSubmission<Input, Result>({
-      input,
+      input: parsedInput,
       getTransaction: () => transaction,
       run: async () => {
         try {
-          if (definition.authorize && !(await definition.authorize(context))) {
-            throw new DbActionError("Action authorization failed.", new DbAuthError());
+          throwIfAborted(signal);
+          if (inputValidation.kind === "error") {
+            throw inputValidation.error;
+          }
+          if (inputValidation.kind === "async") {
+            parsedInput = await raceWithAbort(inputValidation.promise, signal);
+            throwIfAborted(signal);
+            if (definition.affects) {
+              submissionAffected = definition.affects({
+                ...context,
+                q: options.q,
+              });
+            }
+          }
+          if (definition.authorize) {
+            const allowed = await raceWithAbort(
+              Promise.resolve(definition.authorize(context)),
+              signal,
+            );
+            throwIfAborted(signal);
+            if (!allowed) {
+              throw new DbAuthError("Action authorization failed.");
+            }
           }
           if (
             hasNativeCollection(options.collections) &&
@@ -345,46 +558,85 @@ export function createAction<Input, Result>(
                 );
               },
             });
-            const nativeTransaction = mutate(input);
+            const nativeTransaction = mutate(parsedInput);
             context.setTransaction(nativeTransaction);
-            await nativeTransaction.isPersisted.promise;
+            await awaitTransactionSettled(nativeTransaction);
             return result as Result;
           }
           definition.optimistic?.(context);
           definition.optimisticLocal?.(context);
-          return executeRun();
+          return await executeRun();
         } catch (error) {
-          cache.rollback();
-          throw error instanceof DbActionError ? error : new DbActionError("Action failed.", error);
+          rollbackOnce();
+          throw wrapActionError(error);
         }
       },
-      onError: (error) => {
-        submission.error = error;
-        void Promise.resolve(definition.onError?.(error, context)).catch(() => {});
+      onSuccess: async (result) => {
+        if (!definition.onSuccess) return;
+        try {
+          await definition.onSuccess(result, context);
+        } catch (hookError) {
+          reportHookError("onSuccess", hookError);
+        }
       },
-      onSettled: () => {
-        submission.completedAt = Date.now();
+      onError: async (error) => {
+        submissionError = error;
+        options.tracker.notify();
+        if (!definition.onError) return;
+        try {
+          await definition.onError(error, context);
+        } catch (hookError) {
+          reportHookError("onError", hookError);
+        }
+      },
+      onSettled: async () => {
+        submissionCompletedAt = Date.now();
         options.tracker.pending.delete(submission);
-        void Promise.resolve(definition.onSettled?.(context)).catch(() => {});
+        options.tracker.notify();
+        if (!definition.onSettled) return;
+        try {
+          await definition.onSettled(context);
+        } catch (hookError) {
+          reportHookError("onSettled", hookError);
+        }
       },
     });
-    submission = Object.assign(dbSubmission, {
-      startedAt: Date.now(),
-      affected,
-    });
+
+    submission = Object.defineProperties(dbSubmission, {
+      startedAt: { value: startedAt, enumerable: true },
+      actionName: { value: options.name, enumerable: true },
+      affected: {
+        get: () => submissionAffected,
+        set: (value: unknown) => {
+          submissionAffected = value;
+        },
+        enumerable: true,
+      },
+      completedAt: {
+        get: () => submissionCompletedAt,
+        enumerable: true,
+      },
+      error: {
+        get: () => submissionError,
+        enumerable: true,
+      },
+    }) as Submission<Input, Result>;
+
     options.tracker.pending.add(submission);
     if (options.name) {
-      const submissions = options.tracker.submissions.get(options.name) ?? [];
-      submissions.push(submission);
-      options.tracker.submissions.set(options.name, submissions);
+      const maxSubmissions =
+        options.tracker.maxSubmissionsPerAction ?? DEFAULT_MAX_SUBMISSIONS_PER_ACTION;
+      if (maxSubmissions > 0) {
+        const submissions = options.tracker.submissions.get(options.name) ?? [];
+        submissions.push(submission);
+        if (submissions.length > maxSubmissions) {
+          submissions.splice(0, submissions.length - maxSubmissions);
+        }
+        options.tracker.submissions.set(options.name, submissions);
+      }
     }
+    options.tracker.notify();
 
-    dbSubmission.persisted.catch(() => {});
-    void dbSubmission.result
-      .then((result) => definition.onSuccess?.(result, context))
-      .catch(() => {
-        // The result promise remains the action's error surface.
-      });
     return dbSubmission;
   };
 
@@ -398,6 +650,7 @@ export function createAction<Input, Result>(
       name: options.name,
       boundInput: options.boundInput as Partial<NextInput> | undefined,
       q: options.q,
+      onHookError: options.onHookError,
       ...extra,
     });
 
@@ -411,7 +664,7 @@ export function createAction<Input, Result>(
       }) as unknown as DbAction<Omit<Input, keyof Bound>, Result>,
     extend: (extension: Partial<ActionDefinition<Input, Result>>) =>
       derive({ ...definition, ...extension }),
-    input: <NextInput>(validator: (input: NextInput) => NextInput) =>
+    input: <NextInput>(validator: ActionInputValidator<NextInput>) =>
       derive({ ...definition, input: validator } as unknown as ActionDefinition<NextInput, Result>),
     affects: (affects: NonNullable<ActionDefinition<Input, Result>["affects"]>) =>
       derive({ ...definition, affects }),
@@ -440,10 +693,24 @@ function hasNativeCollection(collections: DbCollections): boolean {
 }
 
 function acceptNativeMutations(collections: DbCollections, transaction: Transaction): void {
+  const mutations = Array.isArray(transaction.mutations) ? transaction.mutations : [];
+  const touchedCollections = new Set<object>();
+  for (const mutation of mutations) {
+    if (
+      mutation &&
+      typeof mutation === "object" &&
+      "collection" in mutation &&
+      mutation.collection
+    ) {
+      touchedCollections.add(mutation.collection as object);
+    }
+  }
+  const hasScopedTargets = touchedCollections.size > 0;
   const accepted = new Set<object>();
   for (const collection of Object.values(collections)) {
     const engine = collection.engine;
     if (!engine || accepted.has(engine)) continue;
+    if (hasScopedTargets && !touchedCollections.has(engine)) continue;
     accepted.add(engine);
     const acceptMutations = (
       engine.utils as { acceptMutations?: (transaction: Transaction) => void }
@@ -452,8 +719,8 @@ function acceptNativeMutations(collections: DbCollections, transaction: Transact
   }
 }
 
-export type InferDbActionInput<Action extends DbAction> =
-  Action extends DbAction<infer Input, unknown> ? Input : never;
+export type InferDbActionInput<Action extends DbAction<any, any>> =
+  Action extends DbAction<infer Input, any> ? Input : never;
 
-export type InferDbActionResult<Action extends DbAction> =
-  Action extends DbAction<unknown, infer Result> ? Result : never;
+export type InferDbActionResult<Action extends DbAction<any, any>> =
+  Action extends DbAction<any, infer Result> ? Result : never;

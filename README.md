@@ -1,14 +1,18 @@
 # tanstackstart-db
 
-Schema-first application data helpers for [TanStack DB](https://tanstack.com/db).
+Schema-first application data helpers for [TanStack DB](https://tanstack.com/db)
+1.0 RC, built with a framework-neutral core and first-class integrations for
+**React (TanStack Start React)** and **SolidJS 2.0 (TanStack Start Solid)**.
 
 `@doeixd/tanstackstart-db` turns a small entity schema into a typed application
 data layer: collections, query helpers, optimistic CRUD actions, reusable views,
-live React hooks, route loaders, hydration snapshots, and testing utilities.
+live React hooks and SolidJS 2.0 primitives, typed file-route builders,
+TanStack Start server-function helpers, cursor pagination, hardened SSE live
+transport, read-only Devtools, hydration snapshots, and testing utilities.
 It keeps TanStack DB as the data engine and adds the application-level contracts
 needed to use that engine consistently across a TanStack Start app.
 
-> **Status**: Pre-release (0.x). The API may change between minor versions.
+> **Status**: Pre-release (`0.x`). The API may change between minor versions.
 > See [GOAL.md](./GOAL.md) for design direction and
 > [docs/](./docs/README.md) for deep-dive topics.
 
@@ -17,27 +21,31 @@ needed to use that engine consistently across a TanStack Start app.
 TanStack DB provides reactive client-side collections, live queries, and
 optimistic mutations. Building an application still requires decisions about
 schema ownership, query naming, view projection, action conventions, SSR
-hydration, route loading, and testing.
+hydration, route loading, server functions, real-time transport, and testing.
 
 This package makes those decisions once:
 
+- **Framework-neutral core.** Schema, views, queries, optimistic actions,
+  hydration, pagination, live SSE client/server, server helpers, and devtools
+  telemetry have zero runtime imports of React, Solid, or Router.
 - **Define entities once.** Standard Schema-compatible validators drive runtime
-  validation and TypeScript inference.
+  validation and TypeScript inference (including `interface`-declared entities).
 - **Get a useful API immediately.** Every entity receives typed `q.*` query
   helpers and `a.*` CRUD actions.
 - **Keep optimistic writes observable.** Actions return awaitable submissions
-  with transaction, persistence, result, and status state.
+  with transaction, persistence, result, and reactive status state.
 - **Shape data at component boundaries.** Reusable views select fields and
   materialize declared relationships.
 - **Use the right collection engine per entity.** Start local, connect TanStack
-  Query, persist to `localStorage`, or wrap an existing sync engine such as
-  Electric or PowerSync.
-- **Carry the same model through React and routes.** Live-query hooks, Suspense
-  resources, Router loader builders, confirmed-state hydration, and testing
-  helpers all use the same schema-backed DB.
+  Query, persist to `localStorage`, stream over SSE, paginate by cursor, or
+  wrap an existing sync engine such as Electric or PowerSync.
+- **First-class React & SolidJS 2.0.** Idiomatic React 18/19 hooks & Suspense
+  resources (`./react`) alongside native SolidJS 2.0 split-phase effects,
+  async `<Loading>` / `<Errored>` queries, and fine-grained stores (`./solid`).
 - **Describe a page in one place.** DB file routes collect page views, reusable
-  fragments, action aliases, pending state, boundaries, and hydration into one
-  typed TanStack Router contract.
+  fragments, literal `$param` inference, action aliases, pending state,
+  boundaries, and confirmed-state hydration into one typed TanStack Router
+  contract for either React or Solid.
 
 ## Positioning
 
@@ -49,8 +57,8 @@ replacement for TanStack DB and not a Fate-clone. The relationship is:
   schema validation. Nothing in this package hides those primitives.
 - **Use this package** when you want app-level contracts on top of the
   same engine: typed schema → query/action generation, view masking,
-  route loaders, action aliases, hydration snapshots, React component
-  builders.
+  route loaders, action aliases, hydration snapshots, and React / SolidJS 2.0
+  component builders.
 
 The two are the same data engine. This package layers **contracts**
 (schema-to-CRUD generation, view masking, action aliases, route loader
@@ -60,10 +68,10 @@ normalized cache, transport, or query planner.
 Every abstraction has an escape hatch back to the engine:
 
 - `db.q.raw({ ... })` builds a `DbQuerySpec` from a hand-written
-  native TanStack DB query-builder closure.
-- `db.collections` and `useCollections()` return the typed adapter
+  native TanStack DB query-builder closure or custom async executor.
+- `db.collections` and `useDbCollections()` return the typed adapter
   map; you can read or write rows directly.
-- `useDb()` returns the `StartDb` so React components can reach the
+- `useDb()` returns the `StartDb` so React and Solid components can reach the
   generated queries and actions.
 - `nativeCollection(key, engine)` wraps a pre-existing TanStack DB
   `Collection` (Electric, PowerSync, Query, custom sync engines).
@@ -79,7 +87,7 @@ reach for them.
 ### Level 1: schema to CRUD
 
 Define entities, get a DB, read and write immediately. No views, no
-routes, no React. Useful for scripts, server-side rendering helpers,
+routes, no UI framework. Useful for scripts, server-side rendering helpers,
 or the first hour of an app.
 
 ```ts
@@ -102,9 +110,10 @@ await db.a.post.patch({ id: "post_1", changes: { likes: 1 } });
 ### Level 2: views, components, and routes
 
 Add view masking, typed component builders, and Router route
-contracts. This is the level most apps spend their time in.
+contracts (available for both React and SolidJS 2.0). This is the level most
+apps spend their time in.
 
-```ts
+```tsx
 const postCard = db.view("post", { id: true, title: true, likes: true });
 
 const PostCard = db.component(postCard)(({ post }) => (
@@ -116,6 +125,7 @@ const PostCard = db.component(postCard)(({ post }) => (
 
 export const Route = createDbFileRoute("/posts/$postId")
   .views(({ params, q }) => ({
+    // `params.postId` is inferred as `string` from the literal route path
     post: q.post.byId(params.postId).as(postCard).required(),
   }))
   .actions(({ a, data }) => ({
@@ -124,13 +134,11 @@ export const Route = createDbFileRoute("/posts/$postId")
   .build();
 ```
 
-### Level 3: custom actions, relationships, adapters, devtools
+### Level 3: custom actions, relationships, adapters, live SSE, devtools
 
-Add custom action definitions, schema relationships with native
-joins, collection adapters for sync engines, and a devtools surface
-(planned for v0.2). This is where `extendActions`, `api.one` /
-`api.many`, `localStorageCollection`, `syncCollection`, and the
-`createOptimisticAction` integration live.
+Add custom action definitions, schema relationships with native joins,
+collection adapters for sync engines, TanStack Start server-function helpers,
+hardened SSE live transport, and opt-in read-only `<DbDevtools />` panels.
 
 ```ts
 const appDb = db.extendActions(({ action, c }) => ({
@@ -153,16 +161,20 @@ const appDb = db.extendActions(({ action, c }) => ({
 
 ## At a glance
 
-| Concern     | What the package provides                                                                                                            |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Schema      | Standard Schema entities, indexes, and `one` / `many` relationships                                                                  |
-| Queries     | Generated `byId`, `all`, indexed, and relationship helpers; native TanStack DB execution; live subscriptions; raw query escape hatch |
-| Views       | Typed field masks and nested relationship projections, compiled into native selects and joins where possible                         |
-| Actions     | Generated optimistic CRUD, reusable custom actions, pending state, submission history, and rollback behavior                         |
-| Collections | Local TanStack DB collections, Query Collection, `localStorage`, and generic sync-engine adapters                                    |
-| React       | Provider-backed hooks, live queries, Suspense queries, DB-bound component helpers, and status hooks                                  |
-| Routes      | Fluent TanStack Router file-route builders with deferred queries, preload-only queries, route hydration, and cleanup                 |
-| Testing     | Memory-backed DBs, collection seeding, fixtures, action mocks, render helpers, and async utilities                                   |
+| Concern        | What the package provides                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Core & Schema  | Framework-neutral Standard Schema v1 entities, indexes, `one` / `many` relationships, and `@tanstack/db` 1.0 RC integration                                                                             |
+| Queries        | Generated `byId`, `all`, indexed, and relationship helpers; native TanStack DB execution; live subscriptions; `AbortSignal`; `db.q.raw` escape hatch                                                    |
+| Views          | Typed field masks and nested relationship projections, compiled into native selects and joins where possible                                                                                            |
+| Actions        | Generated optimistic CRUD, reusable custom actions, reactive pending/submission tracking, authorization, and rollback behavior                                                                          |
+| Collections    | Local TanStack DB collections, Query Collection, `localStorage`, cursor-paginated collections, live SSE collections, and generic sync-engine adapters                                                   |
+| React          | Provider-backed hooks, live queries, Suspense resources, DB-bound components, `useListView` / `useLiveCollection`, and TanStack React Router file routes                                                |
+| SolidJS 2.0    | `<DbProvider>`, split-phase live queries, `createDbAsyncQuery` (`<Loading>` / `<Errored>`), `createDbAction`, `createListView` / `createLiveCollection`, and TanStack Solid Router file routes          |
+| Server         | `preloadDbRoute`, `dehydrateDbRoute`, `hydrateDbRoute`, plus `createDbServerHandler` / `createDbServerAction` / `createDbServerQuery` & lossless DB error serialization for TanStack Start              |
+| Pagination     | `createInfiniteQuery` (page-array infinite feeds + SSR warming) and `./pagination` (`paginatedCollectionOptions` cursor collections with `AbortController`)                                             |
+| Live Transport | Hardened SSE push (`./live-server`) with auth/CSRF/ownership checks + `LivePubSubAdapter` scaling, and reconnecting `./live-client`                                                                     |
+| Devtools       | Framework-neutral `inspectDb` / `subscribeDbDevtools` / `createDbDevtoolsController` (`./devtools`) plus opt-in React (`./devtools/react`) and SolidJS 2.0 (`./devtools/solid`) `<DbDevtools />` panels |
+| Testing        | Framework-neutral `./testing` (`createMemoryStartDb`, seeding, fixtures, mocks, route loader harness) plus `./testing/react` and `./testing/solid` component renderers                                  |
 
 ## Quick start
 
@@ -263,7 +275,8 @@ await submission.persisted;
 const updated = await submission;
 ```
 
-Use the DB tracker to drive granular UI feedback:
+Use the DB tracker (or reactive `useDbPending` / `useDbSubmissions` in React
+and SolidJS 2.0) to drive granular UI feedback:
 
 ```ts
 db.pending.any();
@@ -414,8 +427,8 @@ will include pending overlays in the SSR payload.
 DB snapshot to the client:
 
 - `"route"` (default) — the loader returns `{ data, snapshot }` and the
-  client hydrates the DB on mount. The simplest choice when the root
-  layout is purely structural.
+  client hydrates the DB automatically on mount. The simplest choice when the
+  root layout is purely structural.
 - `"root"` — the loader returns the raw data only. A parent layout is
   expected to capture the snapshot and hydrate the DB once, so every
   child route sees the hydrated state without re-sending the snapshot.
@@ -430,7 +443,8 @@ Collection, `localStorage`, and generic sync helpers provide suitable defaults.
 ## React
 
 `@doeixd/tanstackstart-db/react` provides context-backed live-query hooks,
-Suspense resources, status helpers, and component builders.
+Suspense resources, reactive pending/submission hooks, collection hooks,
+component builders, and TanStack React Router file-route builders.
 
 ```tsx
 import { DbProvider, useDbLiveQuery } from "@doeixd/tanstackstart-db/react";
@@ -469,11 +483,11 @@ const PostCard = db.component(postCard)(({ post }) => (
 
 const LikeButton = db
   .component(postCard)
-  .actions(({ a }) => ({ like: a.post.patch.with({ id: postCard.id }) }))
+  .actions(({ a }) => ({ like: a.post.patch }))
   .render(({ post, actions, pending }) => (
     <button
       disabled={pending.field(post, "likes")}
-      onClick={() => actions.like({ changes: { likes: post.likes + 1 } })}
+      onClick={() => actions.like({ id: post.id, changes: { likes: post.likes + 1 } })}
     >
       {post.likes}
     </button>
@@ -501,16 +515,109 @@ const PostTitle = createDbComponent(db)
   .render(({ post }) => <h2>{post.title}</h2>);
 ```
 
+## SolidJS 2.0 & TanStack Start Solid
+
+`@doeixd/tanstackstart-db/solid` targets **SolidJS 2.0** (`solid-js >= 2.0.1`,
+`@solidjs/web >= 2.0.1`) and **TanStack Solid Router** (`>= 2.0.0-rc`) with
+native Solid 2.0 primitives: `<DbProvider>` (`<DbContext value={db}>`),
+split-phase `createEffect` live queries, async `createDbAsyncQuery` integrated
+with `<Loading>` and `<Errored>`, `createDbAction`, fine-grained `createListView`
+/ `createLiveCollection`, and typed file routes with `$param` inference.
+
+```tsx
+import { Errored, Loading } from "solid-js";
+import {
+  DbProvider,
+  createDbAction,
+  createDbAsyncQuery,
+  createDbFileRouteFactory,
+} from "@doeixd/tanstackstart-db/solid";
+import { db, postCard } from "./db";
+
+// 1. Async live query with SolidJS 2.0 <Loading> and <Errored> boundaries + createDbAction
+function PostDetails(props: { postId: string }) {
+  const post = createDbAsyncQuery(() => db.q.post.byId(props.postId).as(postCard).required());
+  const patchPost = createDbAction(db.a.post.patch);
+
+  return (
+    <article>
+      <h1>{post().title}</h1>
+      <button
+        disabled={patchPost.pending()}
+        onClick={() =>
+          void patchPost.run({
+            id: post().id,
+            changes: { likes: post().likes + 1 },
+          })
+        }
+      >
+        {post().likes} likes
+      </button>
+    </article>
+  );
+}
+
+export function App() {
+  return (
+    <DbProvider db={db}>
+      <Errored fallback={(err) => <p>Error: {String(err)}</p>}>
+        <Loading fallback={<p>Loading post…</p>}>
+          <PostDetails postId="post_1" />
+        </Loading>
+      </Errored>
+    </DbProvider>
+  );
+}
+
+// 2. Typed TanStack Solid Router file route with literal `$postId` inference
+const createDbFileRoute = createDbFileRouteFactory({
+  db,
+  defaults: { hydrate: "route" },
+});
+
+export const Route = createDbFileRoute("/posts/$postId")
+  .views(({ params, q }) => ({
+    post: q.post.byId(params.postId).as(postCard).required(),
+  }))
+  .actions(({ a, data }) => ({
+    rename: a.post.patch.with({ id: data.post.id }),
+  }))
+  .component((props) => (
+    <main>
+      <h1>{props.post.title}</h1>
+      <button
+        disabled={props.pending.action("rename")}
+        onClick={() => void props.actions.rename({ changes: { title: "Updated" } })}
+      >
+        Rename
+      </button>
+    </main>
+  ))
+  .build();
+```
+
+See [`docs/solid.md`](./docs/solid.md) for the complete SolidJS 2.0 & TanStack
+Start Solid guide.
+
 ## Pagination
 
-`@doeixd/tanstackstart-db/pagination` provides cursor-based pagination built on
-top of TanStack DB collections. Define a paginated collection once, then use
-`useListView` to load pages incrementally with automatic cursor tracking and
-reactive re-renders.
+Two framework-neutral pagination primitives are available (see
+[`docs/pagination.md`](./docs/pagination.md) for a side-by-side comparison):
+
+1. **`createInfiniteQuery`** (`@doeixd/tanstackstart-db`) — page-array infinite
+   feeds (`pages: ReadonlyArray<Page>`) with SSR first-page route warming,
+   consumed via `useDbLiveInfiniteQuery` / `useDbLiveInfiniteSuspenseQuery`
+   (`./react`) or `createDbLiveInfiniteQuery` (`./solid`).
+2. **`paginatedCollectionOptions`** (`@doeixd/tanstackstart-db/pagination`) —
+   cursor-paginated TanStack DB collections (`after` / `before`,
+   `"forward" | "backward" | "both"`, `AbortController`-backed
+   `refetchFirstPage()`), consumed via `useListView` / `useRefetchPaginated`
+   (`./react`) or `createListView` / `createRefetchPaginated` (`./solid`).
 
 ```tsx
 import { createCollection } from "@tanstack/db";
-import { paginatedCollectionOptions, useListView } from "@doeixd/tanstackstart-db/pagination";
+import { paginatedCollectionOptions } from "@doeixd/tanstackstart-db/pagination";
+import { useListView, useRefetchPaginated } from "@doeixd/tanstackstart-db/react";
 
 const CommentView = db.view("comment", { id: true, body: true, createdAt: true });
 
@@ -521,12 +628,11 @@ const comments = createCollection(
     pageSize: 10,
     cursor: "id",
     direction: "both",
-    fetchPage: async ({ after, before, limit }) => {
-      const params = new URLSearchParams();
+    fetchPage: async ({ after, before, limit, signal }) => {
+      const params = new URLSearchParams({ limit: String(limit) });
       if (after !== undefined) params.set("after", String(after));
       if (before !== undefined) params.set("before", String(before));
-      params.set("limit", String(limit));
-      const response = await fetch(`/api/comments?${params}`);
+      const response = await fetch(`/api/comments?${params}`, { signal });
       return response.json();
     },
   }),
@@ -537,11 +643,13 @@ function PostComments() {
     collection: comments,
     view: CommentView,
   });
+  const refetch = useRefetchPaginated(comments);
 
   return (
     <div>
+      <button onClick={() => void refetch()}>Refresh</button>
       {loadPrevious && (
-        <button onClick={loadPrevious} disabled={state.isLoadingPrevious}>
+        <button onClick={() => void loadPrevious()} disabled={state.isLoadingPrevious}>
           Load older
         </button>
       )}
@@ -549,7 +657,7 @@ function PostComments() {
         <CommentCard key={comment.id} comment={comment} />
       ))}
       {loadNext && (
-        <button onClick={loadNext} disabled={state.isLoadingNext}>
+        <button onClick={() => void loadNext()} disabled={state.isLoadingNext}>
           Load newer
         </button>
       )}
@@ -558,38 +666,16 @@ function PostComments() {
 }
 ```
 
-The `useListView` hook returns a tuple of `[items, loadNext, loadPrevious, state]`:
-
-- `items` - all currently loaded items projected through the view, reactively updated
-- `loadNext` - function to load the next page, or `undefined` if no more pages or a load is in flight
-- `loadPrevious` - function to load the previous page (only present for `direction: "backward"` or `"both"`), or `undefined` if at the start or a load is in flight
-- `state` - pagination state including `hasNextPage`, `hasPreviousPage`, `isLoadingNext`, `isLoadingPrevious`, `error`, `totalCount`, `loadedCount`
-
-Items are deduplicated by `getKey`, so calling `loadNextPage` twice with the
-same cursor is safe. Use `useRefetchPaginated(collection)` to get a stable
-refetch callback for refresh buttons (clears all loaded data and re-fetches
-the first page).
-
-The collection exposes all pagination primitives via `collection.utils`:
-
-- `loadNextPage()` - fetch the next page
-- `loadPreviousPage()` - fetch the previous page (undefined for forward-only)
-- `refetchFirstPage()` - clear all data and re-fetch the first page
-- `subscribe(callback)` - subscribe to pagination state changes
-- `getState()` - get the current pagination state snapshot
-- `getCollection()` - get the underlying collection instance
-
 ## Live transport (SSE)
 
-`@doeixd/tanstackstart-db/live-client` and `@doeixd/tanstackstart-db/live-server`
-provide a complete client/server transport for streaming entity updates over
-Server-Sent Events. The client opens a single EventSource per app; the server
-multiplexes entity events across connections with a per-connection bounded
-queue, control messages for subscribe/unsubscribe, and per-record + per-field
-filtering.
+`@doeixd/tanstackstart-db/live-server` and `@doeixd/tanstackstart-db/live-client`
+provide a hardened client/server transport for streaming entity updates over
+Server-Sent Events with authentication, per-subscription authorization,
+connection ownership binding, Origin/CSRF checks, streaming body limits,
+`LivePubSubAdapter` horizontal scaling, and jittered client reconnection.
 
 ```ts
-// Server (e.g. a TanStack Start API route)
+// Server (e.g. TanStack Start API routes)
 import {
   createLiveEventBus,
   createLiveSseHandler,
@@ -598,21 +684,23 @@ import {
 
 const bus = createLiveEventBus();
 
-export const GET = createLiveSseHandler(bus);
-export const POST = createLiveControlHandler(bus);
+export const GET = createLiveSseHandler(bus, {
+  authenticate: (request) => getSessionUser(request),
+});
+export const POST = createLiveControlHandler(bus, {
+  authenticate: (request) => getSessionUser(request),
+  authorizeSubscribe: ({ principal, entity }) => Boolean(principal && entity),
+});
 
 // Push a server-side event
 bus.update("Post", "1", { changed: ["likes"], value: { id: "1", likes: 99 } });
 ```
 
 ```tsx
-// Client
+// Client (React — or use `createLiveCollection` from `@doeixd/tanstackstart-db/solid`)
 import { createCollection } from "@tanstack/db";
-import {
-  createLiveClient,
-  liveCollectionOptions,
-  useLiveCollection,
-} from "@doeixd/tanstackstart-db/live-client";
+import { createLiveClient, liveCollectionOptions } from "@doeixd/tanstackstart-db/live-client";
+import { useLiveCollection } from "@doeixd/tanstackstart-db/react";
 
 const live = createLiveClient({ url: "/api/live" });
 
@@ -637,38 +725,25 @@ function PostList() {
 }
 ```
 
-Field-level subscription:
-
-```ts
-// Only receive "likes" changes for the Post entity
-live.subscribe(
-  "Post",
-  (event) => {
-    /* ... */
-  },
-  { fields: ["likes"] },
-);
-```
-
-The wire format is SSE `event: entity.create|update|delete|invalid` with JSON
-`data:` and an optional `id:` (used as `Last-Event-ID` for resumable streams).
-Control messages are POSTed to `${url}/control` (or `controlUrl` if provided)
-as JSON: `{ type: "subscribe"|"unsubscribe", connectionId, entity, id?, fields? }`.
+See [`docs/live-transport.md`](./docs/live-transport.md) for the full wire
+protocol, security reference, and Redis/Postgres `LivePubSubAdapter` scaling
+guide.
 
 ## DB file routes
 
-The main application-level value of the React entrypoint is its DB file-route
-builder. A DB file route is a typed page contract compiled to an official
-TanStack Router `createFileRoute(path)(options)` route.
+Both `@doeixd/tanstackstart-db/react` and `@doeixd/tanstackstart-db/solid`
+export `createDbFileRouteFactory`, compiling a typed page contract into an
+official TanStack Router `createFileRoute(path)(options)` route.
 
 Instead of scattering page reads and mutation wiring across loader functions,
 components, and hooks, the route declares:
 
-- the data and views the page needs;
+- the data and views the page needs (with literal `$param` inference from the
+  route path);
 - reusable fragments shared with other routes;
 - actions the page exposes, including route-bound inputs;
-- pending, submission, refetch, and hydration state;
-- Router search validation, loader dependencies, and boundaries.
+- reactive pending, submission, refetch, and hydration state;
+- Router search validation, `beforeLoad`, `loaderDeps`, and boundaries.
 
 ```ts
 import { createDbFileRouteFactory } from "@doeixd/tanstackstart-db/react";
@@ -699,7 +774,7 @@ Independent specs in each fragment stage are awaited together with
 `Promise.all`; dependent stages run in order; deferred specs are returned as
 promises; preload-only specs warm collections without becoming component data.
 When `hydrate: "route"` is enabled, the same loader response also includes a
-confirmed-state snapshot for client hydration.
+confirmed-state snapshot for idempotent client hydration.
 
 This means one navigation invokes one route loader request. It does **not**
 promise that arbitrary adapter code makes only one backend HTTP call: that is
@@ -724,19 +799,8 @@ export const Route = createDbFileRoute("/posts/$postId").views(postPageFragment)
 
 Repeated `.queries(...)` and `.views(...)` calls append stages rather than
 replacing earlier declarations. A later stage can use the data resolved by an
-earlier fragment:
-
-```ts
-export const Route = createDbFileRoute("/posts/$postId")
-  .views(postPageFragment)
-  .views(({ data, q }) => ({
-    comments: q.comment.byPost(data.post.id).as(commentCard),
-  }))
-  .build();
-```
-
-Use `composeDbRouteFragments(...)` when the composed contract should be reused
-by several routes:
+earlier fragment, or compose fragments into a reusable contract with
+`composeDbRouteFragments(...)`:
 
 ```ts
 import { composeDbRouteFragments } from "@doeixd/tanstackstart-db/react";
@@ -748,12 +812,8 @@ const postWithComments = composeDbRouteFragments(postPageFragment, ({ data, q })
 export const Route = createDbFileRoute("/posts/$postId").views(postWithComments).build();
 ```
 
-Fragment stages still run inside the same Router loader request. Staging exists
-so later query specs can be built from earlier results without creating a
-second route loader or moving data dependencies into components.
-
-For standalone modules that are not attached to a DB-bound factory, the React
-entrypoint also exports `createDbRouteFragment(...)`.
+Both `./react` and `./solid` also export `createDbRouteFragment(...)` for
+standalone fragment modules.
 
 ### Route actions
 
@@ -762,7 +822,7 @@ optimistic changes, persistence, affected fields and queries, invalidation,
 authorization, and lifecycle hooks. Routes normally expose those actions,
 optionally rename them, and bind values already known from route data.
 
-```ts
+```tsx
 const postRoute = createDbFileRoute("/posts/$postId")
   .views(postPageFragment)
   .actions(({ a, data }) => ({
@@ -802,32 +862,79 @@ postRoute.useQuery("post");
 ```
 
 Query specs can opt into `.required()`, `.defer()`, and `.preloadOnly()`.
-Factory defaults support `hydrate: "route"`, `requireViews`, `live: false`,
-and Router `ssr` forwarding. See
-[`docs/pagination.md`](./docs/pagination.md) for the infinite-query runtime,
-`useDbLiveInfiniteQuery` / `useDbLiveInfiniteSuspenseQuery`, and the
-route-builder's first-page SSR warming; and
-[`docs/query-keys.md`](./docs/query-keys.md) for how query keys compose, how
-the React resource cache deduplicates, and how `affects(...)` declares
-invalidation.
+Factory defaults support `hydrate: "route" | "root" | "manual"`,
+`snapshot: "confirmed-only" | "include-pending-for-debug"`, `requireViews`,
+`live`, and Router `ssr` forwarding.
 
 Deferred native route queries retain a live subscription after their first
 value resolves. Compiled route components release those subscriptions on
 unmount. Loader-only consumers should call `builder.dispose()` when retained
 route data is no longer needed.
 
-## Server helpers
+## Server helpers (TanStack Start)
 
-`@doeixd/tanstackstart-db/server` exports `preloadDbRoute`,
-`dehydrateDbRoute`, and `hydrateDbRoute` for SSR data transfer. It also provides
-thin `createDbServerFn` and `createDbServerHandler` wrappers for environments
-that already have a DB in scope. Production TanStack Start routes can keep using
-the framework's own server-function integration.
+`@doeixd/tanstackstart-db/server` is framework-neutral and integrates with both
+`@tanstack/react-start` and `@tanstack/solid-start`:
+
+- **`preloadDbRoute`**, **`dehydrateDbRoute`**, **`hydrateDbRoute`** — run
+  staged route fragments/bundles with full `StartDb` generic inference,
+  `.defer()`, `.preloadOnly()`, `requireViews`, `snapshot` modes, and
+  `AbortSignal`.
+- **`createDbServerHandler`**, **`createDbServerAction`**,
+  **`createDbServerQuery`** — typed handlers compatible with TanStack Start's
+  `createServerFn(...).handler(...)`, supporting per-request `getDb(ctx)`,
+  Standard Schema v1 or function `input` validation, `authorize` gates,
+  `AbortSignal`, and optional `includeSnapshot: true`.
+- **`serializeDbError`** / **`deserializeDbError`** /
+  **`isDbServerFnErrorPayload`** — lossless JSON transport of typed DB errors
+  (`DbAuthError`, `DbConflictError`, `DbNotFoundError`, etc.) across server
+  function boundaries.
+
+```ts
+import { createDbServerAction, preloadDbRoute } from "@doeixd/tanstackstart-db/server";
+import { db, postCard } from "./db";
+
+export const likePostHandler = createDbServerAction({
+  getDb: () => createRequestDb(),
+  authorize: ({ context }) => Boolean(context),
+  includeSnapshot: true,
+  handler: async ({ a, input }: { a: typeof db.a; input: { id: string; likes: number } }) =>
+    a.post.patch({ id: input.id, changes: { likes: input.likes } }),
+});
+
+export const loadPostPage = (postId: string) =>
+  preloadDbRoute({
+    db,
+    params: { postId },
+    queries: ({ params, q }) => ({
+      post: q.post.byId(params.postId).as(postCard).required(),
+    }),
+  });
+```
+
+## Devtools
+
+Opt-in, read-only, push-driven Devtools with zero overhead when unused:
+
+- **`@doeixd/tanstackstart-db/devtools`** — `inspectDb`, `subscribeDbDevtools`,
+  `createDbDevtoolsController`.
+- **`@doeixd/tanstackstart-db/devtools/react`** — `<DbDevtools />` for React.
+- **`@doeixd/tanstackstart-db/devtools/solid`** — `<DbDevtools />` for SolidJS 2.0.
+
+```tsx
+import { DbDevtools } from "@doeixd/tanstackstart-db/devtools/react";
+// or "@doeixd/tanstackstart-db/devtools/solid"
+
+<DbDevtools position="bottom-right" includeRows />;
+```
+
+See [`docs/devtools.md`](./docs/devtools.md) for snapshot types, controller
+usage, and component props.
 
 ## Type inference
 
-Runtime schema, view, and query values also carry their projected TypeScript
-types:
+Runtime schema, view, query, action, and route values carry their projected
+TypeScript types end to end:
 
 ```ts
 import type { InferDbQueryResult, InferView } from "@doeixd/tanstackstart-db";
@@ -840,11 +947,16 @@ type PostResult = InferDbQueryResult<ReturnType<typeof db.q.post.byId>>;
 
 ## Testing
 
-`@doeixd/tanstackstart-db/testing` provides focused helpers for tests that
-should exercise the application model without requiring a browser sync engine.
+Testing utilities are split into a framework-neutral core plus React and
+SolidJS 2.0 component renderers:
 
 ```ts
-import { createMemoryStartDb, fixture, seedCollections } from "@doeixd/tanstackstart-db/testing";
+import {
+  createMemoryStartDb,
+  fixture,
+  renderDbRoute,
+  seedCollections,
+} from "@doeixd/tanstackstart-db/testing";
 
 const db = createMemoryStartDb(schema);
 seedCollections(db, {
@@ -853,43 +965,46 @@ seedCollections(db, {
 
 const userCard = db.view("user", { id: true, name: true });
 const user = fixture(userCard, { id: "user_1", name: "Ada" });
-```
 
-The testing entrypoint also exports `listFixture`, `mockDbAction`,
-`renderDbComponent`, `renderDbRoute`, `waitFor`, and `flushMicrotasks`.
-
-DB route builders can be exercised without mounting a Router:
-
-```ts
 const { data } = await renderDbRoute(postRoute, {
   params: { postId: "post_1" },
 });
-
-expect(data.post.title).toBe("Hello");
 ```
 
-## Public entrypoints
+- `@doeixd/tanstackstart-db/testing` — `createMemoryStartDb`, `seedCollections`,
+  `fixture`, `listFixture`, `mockDbAction`, `renderDbRoute`, `waitFor`,
+  `flushMicrotasks`.
+- `@doeixd/tanstackstart-db/testing/react` — re-exports `./testing` plus
+  `renderDbComponent` (React SSR renderer).
+- `@doeixd/tanstackstart-db/testing/solid` — re-exports `./testing` plus
+  `renderDbSolidComponent` (SolidJS 2.0 DOM/SSR renderer with `<DbProvider>`
+  wrapping).
 
-```txt
-@doeixd/tanstackstart-db
-@doeixd/tanstackstart-db/schema
-@doeixd/tanstackstart-db/react
-@doeixd/tanstackstart-db/server
-@doeixd/tanstackstart-db/testing
-@doeixd/tanstackstart-db/pagination
-@doeixd/tanstackstart-db/live-client
-@doeixd/tanstackstart-db/live-server
-@doeixd/tanstackstart-db/query-collection
-@doeixd/tanstackstart-db/local-storage-collection
-@doeixd/tanstackstart-db/sync-collection
-```
+## Subpath exports
 
-Peer dependency requirements by entrypoint:
+Every public entrypoint in `package.json` ships conditional `{ types, import }`
+ESM exports (`sideEffects: false`), and all framework/adapter peer dependencies
+are optional:
 
-- `@tanstack/query-core` and `@tanstack/query-db-collection` for
-  `query-collection`
-- `react` and `@tanstack/react-router` for the root package and `react`
-- `react-dom` for `testing`
+| Subpath                                             | Purpose                                                                                                                          | Optional Peer Dependencies                              |
+| --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `@doeixd/tanstackstart-db`                          | Core DB, views, queries, actions, optimistic cache, hydration, infinite queries, errors                                          | _(none — `@tanstack/db` is a direct dependency)_        |
+| `@doeixd/tanstackstart-db/schema`                   | `defineDbSchema`, `defineEntity`, `entity`, `passthrough`, Standard Schema v1 types                                              | _(none)_                                                |
+| `@doeixd/tanstackstart-db/react`                    | React 18/19 hooks, Suspense queries, `useListView`, `useLiveCollection`, components, file routes                                 | `react`, `@tanstack/react-router`                       |
+| `@doeixd/tanstackstart-db/solid`                    | SolidJS 2.0 primitives, `<Loading>`/`<Errored>` async queries, `createListView`, `createLiveCollection`, components, file routes | `solid-js`, `@solidjs/web`, `@tanstack/solid-router`    |
+| `@doeixd/tanstackstart-db/server`                   | `preloadDbRoute`, `createDbServerHandler`/`Action`/`Query`, `serializeDbError`/`deserializeDbError`, route hydration             | _(none)_                                                |
+| `@doeixd/tanstackstart-db/query-collection`         | TanStack Query collection adapter (`queryCollection`)                                                                            | `@tanstack/query-core`, `@tanstack/query-db-collection` |
+| `@doeixd/tanstackstart-db/local-storage-collection` | Browser/custom-storage persisted collection adapter (`localStorageCollection`)                                                   | _(none)_                                                |
+| `@doeixd/tanstackstart-db/sync-collection`          | Generic adapter for Electric, PowerSync, or custom TanStack DB collections (`syncCollection`)                                    | _(none)_                                                |
+| `@doeixd/tanstackstart-db/pagination`               | Cursor-paginated TanStack DB collection config (`paginatedCollectionOptions`)                                                    | _(none)_                                                |
+| `@doeixd/tanstackstart-db/live-client`              | Reconnecting SSE `LiveClient` and `liveCollectionOptions`                                                                        | _(none)_                                                |
+| `@doeixd/tanstackstart-db/live-server`              | Hardened `LiveEventBus`, `createLiveSseHandler`, `createLiveControlHandler`, `LivePubSubAdapter`                                 | _(none)_                                                |
+| `@doeixd/tanstackstart-db/devtools`                 | Framework-neutral `inspectDb`, `subscribeDbDevtools`, `createDbDevtoolsController`                                               | _(none)_                                                |
+| `@doeixd/tanstackstart-db/devtools/react`           | React `<DbDevtools />` inspector panel                                                                                           | `react`                                                 |
+| `@doeixd/tanstackstart-db/devtools/solid`           | SolidJS 2.0 `<DbDevtools />` inspector panel                                                                                     | `solid-js`, `@solidjs/web`                              |
+| `@doeixd/tanstackstart-db/testing`                  | Framework-neutral memory DB, seeding, fixtures, action mocks, route loader harness                                               | _(none)_                                                |
+| `@doeixd/tanstackstart-db/testing/react`            | `./testing` + `renderDbComponent` for React                                                                                      | `react`, `react-dom`                                    |
+| `@doeixd/tanstackstart-db/testing/solid`            | `./testing` + `renderDbSolidComponent` for SolidJS 2.0                                                                           | `solid-js`, `@solidjs/web`                              |
 
 ## Development
 

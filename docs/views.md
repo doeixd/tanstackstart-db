@@ -173,9 +173,13 @@ relationships must be resolved after execution.
    selection includes foldable `one` joins, by emitting a native TanStack DB
    join clause and keeping the post-execute materialization step in place for
    non-foldable fields.
-3. Strips the internal `$`-prefixed virtual metadata TanStack DB adds (such as
-   `$collectionId`, `$key`, `$origin`, `$synced`) so the caller only sees the
-   projected fields.
+3. Strips the internal TanStack DB 1.0 virtual metadata keys
+   (`$collectionId`, `$key`, `$origin`, `$hasPendingWrites`, plus legacy
+   `$synced`) and dangerous prototype keys (`__proto__`, `constructor`,
+   `prototype`) via `stripVirtualProps` (`src/internal/sanitize.ts`) so
+   the caller only sees the projected fields — while preserving domain
+   `$`-prefixed fields and non-plain values (`Date`, `Map`, `Set`,
+   `RegExp`, `URL`, `Uint8Array`, and class instances).
 
 ```ts
 const post = await db.q.post.byId("post_1").as(postCard).execute();

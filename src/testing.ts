@@ -1,10 +1,9 @@
-import { createElement, type ReactNode } from "react";
-import { renderToString } from "react-dom/server";
-import type { DbAction } from "./action.ts";
+import { createAction, createActionTracker, type DbAction } from "./action.ts";
 import { MemoryCollection } from "./collection.ts";
-import { createStartDbFromSchema, queryCollection, type StartDb } from "./db.ts";
-import type { DbSchema } from "./schema.ts";
-import { createDbActionSubmission } from "./transaction.ts";
+import { queryCollection, type QueryCollectionDefinition } from "./collection-definition.ts";
+import { createStartDbFromSchema, type StartDb } from "./db.ts";
+import type { DbSchema, EntityName, StandardSchemaV1 } from "./schema.ts";
+import { createDbActionSubmission, type DbActionSubmission } from "./transaction.ts";
 import type { DbView, InferView } from "./view.ts";
 
 /**
@@ -23,15 +22,19 @@ import type { DbView, InferView } from "./view.ts";
  */
 export function createMemoryStartDb<Schema extends DbSchema>(schema: Schema): StartDb<Schema> {
   return createStartDbFromSchema(schema, {
-    collections: () =>
-      Object.fromEntries(
-        Object.entries(schema.entities).map(([name, definition]) => [
-          name,
-          queryCollection(name, {
-            collection: new MemoryCollection(definition.key),
-          }),
-        ]),
-      ) as never,
+    collections: () => {
+      const definitions: Partial<
+        Record<EntityName<Schema>, QueryCollectionDefinition<Record<string, unknown>>>
+      > = {};
+      for (const name of Object.keys(schema.entities) as Array<EntityName<Schema>>) {
+        const definition = schema.entities[name];
+        if (!definition) continue;
+        definitions[name] = queryCollection(name, {
+          collection: new MemoryCollection(definition.key),
+        });
+      }
+      return definitions;
+    },
   });
 }
 
@@ -51,17 +54,25 @@ export function createMemoryStartDb<Schema extends DbSchema>(schema: Schema): St
  * });
  * ```
  */
+function isInsertableCollection(
+  value: unknown,
+): value is { readonly insert: (value: Record<string, unknown>) => unknown } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "insert" in value &&
+    typeof value.insert === "function"
+  );
+}
+
 export function seedCollections<Schema extends DbSchema, Actions extends Record<string, unknown>>(
   db: StartDb<Schema, Actions>,
   values: Readonly<Record<string, ReadonlyArray<Record<string, unknown>>>>,
 ): void {
-  const collections = db.collections as unknown as Record<
-    string,
-    { insert: (value: Record<string, unknown>) => unknown }
-  >;
   for (const [name, entities] of Object.entries(values)) {
-    const collection = collections[name];
-    if (!collection) continue;
+    if (!Object.prototype.hasOwnProperty.call(db.collections, name)) continue;
+    const collection: unknown = Reflect.get(db.collections, name);
+    if (!isInsertableCollection(collection)) continue;
     for (const entity of entities) {
       collection.insert(entity);
     }
@@ -132,12 +143,76 @@ export function listFixture<View extends DbView>(
 export function mockDbAction<Input, Result>(
   handler: (input: Input) => Result | Promise<Result>,
 ): DbAction<Input, Result> {
-  const action = ((input: Input) =>
+  let actionName: string | undefined;
+  const toFullAction = (): DbAction<Input, Result> =>
+    createAction(
+      { run: ({ input }) => handler(input) },
+      { collections: {}, tracker: createActionTracker(), name: actionName },
+    );
+
+  const invoke = (input: Input): DbActionSubmission<Input, Result> =>
     createDbActionSubmission({
       input,
       run: () => handler(input),
-    })) as unknown as DbAction<Input, Result>;
-  return action;
+    });
+
+  function mockInput<Schema extends StandardSchemaV1>(
+    schema: Schema,
+  ): DbAction<
+    NonNullable<Schema["~standard"]["types"]> extends { readonly output: infer Output }
+      ? Output
+      : unknown,
+    Result
+  >;
+  function mockInput<NextInput>(
+    validator: (input: NextInput) => NextInput,
+  ): DbAction<NextInput, Result>;
+  function mockInput(
+    validator: StandardSchemaV1 | ((input: unknown) => unknown),
+  ): DbAction<unknown, Result> {
+    const full = toFullAction();
+    return typeof validator === "function" ? full.input(validator) : full.input(validator);
+  }
+
+  return Object.assign(invoke, {
+    get actionName() {
+      return actionName;
+    },
+    __setActionName(name: string) {
+      actionName = name;
+    },
+    with<Bound extends Partial<Input>>(bound: Bound) {
+      return toFullAction().with(bound);
+    },
+    extend(extension: Parameters<DbAction<Input, Result>["extend"]>[0]) {
+      return toFullAction().extend(extension);
+    },
+    input: mockInput,
+    affects(factory: Parameters<DbAction<Input, Result>["affects"]>[0]) {
+      return toFullAction().affects(factory);
+    },
+    optimistic(opt: Parameters<DbAction<Input, Result>["optimistic"]>[0]) {
+      return toFullAction().optimistic(opt);
+    },
+    returns<View>(view: View) {
+      return toFullAction().returns(view);
+    },
+    invalidate(factory: Parameters<DbAction<Input, Result>["invalidate"]>[0]) {
+      return toFullAction().invalidate(factory);
+    },
+    authorize(auth: Parameters<DbAction<Input, Result>["authorize"]>[0]) {
+      return toFullAction().authorize(auth);
+    },
+    onSuccess(cb: Parameters<DbAction<Input, Result>["onSuccess"]>[0]) {
+      return toFullAction().onSuccess(cb);
+    },
+    onError(cb: Parameters<DbAction<Input, Result>["onError"]>[0]) {
+      return toFullAction().onError(cb);
+    },
+    onSettled(cb: Parameters<DbAction<Input, Result>["onSettled"]>[0]) {
+      return toFullAction().onSettled(cb);
+    },
+  });
 }
 
 /**
@@ -163,43 +238,22 @@ export function mockDbAction<Input, Result>(
  * expect(data.post).toMatchObject({ id: "p1" });
  * ```
  */
-export async function renderDbRoute<Route extends { load: (options: never) => Promise<unknown> }>(
+export async function renderDbRoute<
+  Route extends {
+    load(options: {
+      readonly params?: Record<string, string>;
+      readonly context?: unknown;
+    }): Promise<unknown>;
+  },
+>(
   route: Route,
   options: { readonly params?: Record<string, string>; readonly context?: unknown } = {},
 ): Promise<{
   readonly route: Route;
   readonly data: Awaited<ReturnType<Route["load"]>>;
 }> {
-  const data = (await route.load(options as never)) as Awaited<ReturnType<Route["load"]>>;
+  const data = (await route.load(options)) as Awaited<ReturnType<Route["load"]>>;
   return { route, data };
-}
-
-/**
- * Render a component factory to its HTML string. The factory is called
- * with the provided `props`. Returns the rendered markup and the props
- * for further assertion.
- *
- * @typeParam Props - the component's props type. Inferred from `component`.
- *
- * @example
- * ```ts
- * const PostTitle = createDbComponent(db)
- *   .props<{ postId: string }>()
- *   .views(({ props, q }) => ({ post: q.post.byId(props.postId) }))
- *   .render(({ post }) => createElement("h2", null, post.title));
- *
- * const { html } = await renderDbComponent(PostTitle, { postId: "p1" });
- * expect(html).toContain("Hello");
- * ```
- */
-export async function renderDbComponent<Props extends Record<string, unknown>>(
-  component: (props: Props) => ReactNode,
-  props: Props,
-): Promise<{ readonly html: string; readonly props: Props }> {
-  return {
-    html: renderToString(createElement(component, props)),
-    props,
-  };
 }
 
 /**
